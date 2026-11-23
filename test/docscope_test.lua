@@ -31,3 +31,15 @@ for _,bad in ipairs({'','book.pdf','/mnt/onboard/book.pdf','../state',string.rep
  assert(not Scope.valid(bad));assert(not pcall(Scope.path,'/v1/state',bad))
 end
 print('Document scope checks passed: distinct opaque IDs, per-book metadata reuse, native-fingerprint invalidation, safe chat routes, OCR/general separation, missing-settings and malformed-ID refusal; no book reads or copies')
+local unsaved=settings()
+unsaved.flush=function() return nil end
+assert(not pcall(Scope.id,unsaved) and unsaved.data.kobocodex_chat_scope==nil)
+unsaved.flush=function()return true end
+assert(Scope.valid(Scope.id(unsaved)))
+local late=settings()
+late.data.partial_md5_checksum=nil
+local original=Scope.id(late)
+late.data.partial_md5_checksum=string.rep('d',32)
+assert(Scope.id(late)==original and late.data.kobocodex_chat_scope.fingerprint==late.data.partial_md5_checksum)
+late.data.partial_md5_checksum=nil
+assert(Scope.id(late)==original)

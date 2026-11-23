@@ -27,14 +27,13 @@ separate from other Codex or ChatGPT conversations.
 
 | Data | Storage and lifetime |
 | --- | --- |
-| Working conversation | Mac bridge memory; lost when the bridge stops unless archived. |
+| Working conversation | Private Mac database `.private/working-chats.sqlite` stores questions, retry IDs, and completed answers. |
 | Saved book conversation | Private files on the Mac; retained across bridge restarts. |
-| Draft, unsent ink, passage attachment | Reader-instance memory; not retained across KOReader restarts. |
-| Book conversation identity | Native KOReader book settings; retained through normal book save/close. |
+| Draft and unsent ink | Local per-chat JSON in KOReader’s settings directory. Edits are checkpointed at one-second intervals and on close and send. |
+| Passage attachment | Reader-instance memory. Select the passage again after a reader restart. |
+| Book conversation identity | Native KOReader book settings; flushed when the chat ID is created. |
 
-Archive working chats before restarting the bridge. Reopening a saved conversation
-and adding follow-ups does not automatically save those new messages; use New chat
-again when you want to archive them. Deleting a book's native KOReader settings can
+A restart restores the last committed conversation. An interrupted send retains its question and an interruption notice. Completed answers are committed before display. A hard stop can lose partial output from an unfinished reply. New chat creates a separate archive snapshot. Deleting a book's native KOReader settings can
 also lose its route to the saved conversations, so preserve those settings.
 
 Reopening displays saved text without a model request. The next explicit Send starts
@@ -102,7 +101,7 @@ General state exposes running-reply and pending-change counts for safe maintenan
 ## Deployment and verification
 
 Update the bridge and all plugin Lua files together, preserving pairing, archives,
-and native book settings. Archive work before restarting the bridge and restart
+and native book settings. Archive work before stopping a pre-upgrade bridge and restart
 KOReader after replacing client files. No book import, copying, or indexing is involved.
 
 Node tests cover isolation, replay, persistence, bounds, storage failures, and local

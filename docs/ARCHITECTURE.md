@@ -12,7 +12,7 @@ flowchart LR
  V -->|Recognized text| B
  B --> A[Private chat archives]
  B --> Q[Private export queue]
- P[Obsidian companion] -->|Authenticated loopback pull and ack| B
+ P[Obsidian companion] -->|Private Unix socket pull and ack| B
  P -->|Vault API| N[Selected vault notes]
 ```
 
@@ -36,7 +36,7 @@ Follow-ups reuse the book conversation. The bridge retains concise visible quest
 separately from the submitted context wrapper. Answers enter client snapshots only
 when the turn completes, including interrupted or failed turns with partial text.
 
-Working chats stay in memory. `archives.mjs` saves bounded per-book transcripts on
+Working chats use a private SQLite journal. The bridge commits each send intent before dispatch and each final answer before display. It restores transcripts and retry IDs into fresh in-memory sessions on restart. `archives.mjs` saves bounded per-book transcripts on
 New chat or before reopening another archive, using atomic writes and per-book mutation
 locks. Reopen displays saved text without a model call; an explicit follow-up supplies
 bounded recent context to a fresh model thread. See [chats and archives](CHATS.md).
@@ -73,12 +73,12 @@ continues with text submission; preview does not start a model turn. See
 
 ## Obsidian delivery
 
-`companion.mjs` exposes a separate authenticated API at `127.0.0.1:9444` when configured.
+`companion.mjs` serves its authenticated API over a Unix socket in an owner-only directory when configured.
 Its credential lives in Application Support and is distinct from the reader token.
 The runtime retains only a nonsecret pairing-location pointer; archives and queued
 exports remain in its private directory. No companion route forwards model RPC.
 
-The bundled desktop plugin claims one vault, polls the queue, and creates snapshot
+The indexed SQLite queue separates immutable export payloads from delivery status. Conflicted records can be retried independently. The bundled desktop plugin claims one vault, polls the queue, and creates snapshot
 notes through the Vault API. It retains private planned/written receipts outside the
 vault before acknowledging delivery. Deterministic export IDs and content hashes
 support retry recovery without replacing user edits. Closing Obsidian pauses note

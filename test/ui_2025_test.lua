@@ -146,6 +146,7 @@ local function bookSettings()
  return{data=data,readSetting=function(_,key)return data[key]end,saveSetting=function(_,key,value)data[key]=value end}
 end
 local Plugin=dofile('kobocodex.koplugin/main.lua')
+Plugin.draft_store={load=function()end,save=function()end}
 local registered
 local plugin=setmetatable({ui={menu={registerToMainMenu=function(_,p)registered=p end}}},{__index=Plugin})
 plugin:init();assert(registered==plugin)
@@ -1159,6 +1160,19 @@ local function actual_request(id)
  return Plugin.request(againA,'GET','/v1/state',nil,id)
 end
 assert(actual_request(idA).documentId==idA and request_line=='GET /v1/documents/'..idA..'/state HTTP/1.1')
+do (function()
+ local cached={{role='assistant',text=string.rep('x',500000)}}
+ againA.state={documentId=idA,messages=cached,revision='unchanged'}
+ response_data={documentId=idA,active=true,revision='unchanged'}
+ local delta=actual_request(idA)
+ assert(delta.messages==nil and #require('string.buffer').encode({true,delta})<256,'large cached history must stay out of the worker pipe')
+ againA.request=Plugin.request
+ againA:requestAsync('GET','/v1/state',nil,'refreshing',function(success,value)
+  assert(success and value.messages==cached,'parent must reuse its original transcript')
+ end)
+ response='HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}';offset=1
+ againA:finish()
+end)() end
 response_data={documentId=idB,active=false,messages={},notice=''}
 assert(not pcall(actual_request,idA),'wrong-document response must be rejected')
 status=404;response_data={error='Unknown endpoint'}
@@ -1229,3 +1243,25 @@ assert(archivedReader.viewer:getInputText()=='Keep this draft')
 archivedReader:showHistory({},1);assert(ui.shown[#ui.shown].title=='No saved chats — NEVER_SEND_DOCUMENT_5.pdf')
 plugin:more();assert(not button(ui.shown[#ui.shown],'Chat history'),'file-manager/general chat has no book history')
 print('Archive UI checks passed: document-only controls, non-blocking metadata load, five-entry local pagination, archive confirmation, scoped reopen, failure/draft/ink preservation, stale attachment/retry cleanup, busy refusal and close safety')
+
+do (function()
+ local buffer=require('string.buffer')
+ local disk={}
+ local store={load=function(scope)return disk[scope] and buffer.decode(disk[scope]) end,
+              save=function(scope,data)disk[scope]=buffer.encode(data) end}
+ local reader=scopedReader(settingsA,1);reader.draft_store=store;reader:render()
+ reader.viewer:setInputText('Offline draft')
+ reader.viewer.ink_data={version=2,width=100,height=100,strokes={{{10,20}}}}
+ reader.viewer.edited_callback(true)
+ assert(reader.draft_scheduled)
+ reader.save_draft()
+ local other=scopedReader(settingsB,2);other.draft_store=store;other:render()
+ assert(other.viewer:getInputText()=='')
+ local restored=scopedReader(settingsA,1);restored.draft_store=store;restored:render()
+ assert(restored.viewer:getInputText()=='Offline draft' and restored.viewer.ink_data.strokes[1][1][2]==20)
+ assert(#restored.jobs==0,'restore must not send a draft')
+ restored.viewer.ink_data=nil;restored.ink_data=nil
+ restored:send('Offline draft');restored:finish()
+ assert(buffer.decode(disk[idA]).text=='','accepted draft must not return after restart')
+end)() end
+print('Recovery checks passed: scoped draft/ink restore, accepted draft clearing, metadata-only worker results')

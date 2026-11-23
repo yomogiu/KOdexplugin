@@ -19,17 +19,16 @@ async function fixture(t, options = {}) {
   const pairingFile = await configureCompanion(privateRoot, 'create', { pairingsRoot });
   const archives = new DiskArchives(join(privateRoot, 'chat-archives'));
   const store = new Companion(privateRoot, archives, options);
-  const server = http.createServer(companionHandler(store));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const socketRoot = await mkdtemp('/private/tmp/kdx-');
+  t.after(() => rm(socketRoot, { recursive:true, force:true }));
+  const server = await startCompanion(privateRoot, archives, { socketRoot, store });
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
-  const port = server.address().port;
-  const transport = { request: (options, callback) => http.request({ ...options, port }, callback) };
-  const send = (config, key, route, body) => core.request(config, key, route, body, transport);
+  const send = (config, key, route, body) => core.request(config, key, route, body, socketRoot);
   const vaultRoot = join(root, 'Vault'); await mkdir(vaultRoot);
   const vault = new TestVault(vaultRoot);
   const localRoot = join(root, 'local-settings');
   const client = new core.Connection({ vault, vaultRoot, localRoot, pairingsRoot, send }); await client.initialize();
-  return { root, privateRoot, pairingFile, pairingsRoot, archives, store, server, port, send, vaultRoot, vault, localRoot, client };
+  return { root, privateRoot, pairingFile, pairingsRoot, archives, store, server, socketRoot, send, vaultRoot, vault, localRoot, client };
 }
 class TestVault {
   constructor(root) { this.root = root; this.files = new Map(); this.created = 0; }
@@ -64,7 +63,7 @@ test('explicit archive import preserves full context and stable source identitie
   const catalog = await f.client.call('/v1/archives');
   assert.equal(catalog.archives.length, 1); assert.equal(catalog.archives[0].archiveId, saved.id);
   assert.equal(JSON.stringify(catalog).includes('original book text'), false, 'catalog exposes metadata only');
-  assert.equal((await f.store.queue()).length, 0, 'listing does not export');
+  assert.equal((await f.client.call('/v1/status')).pendingCount, 0, 'listing does not export');
   const body = { documentId: doc, archiveId: saved.id };
   const first = await f.client.call('/v1/export', body);
   const retry = await f.client.call('/v1/export', body); assert.equal(first.id, retry.id);
@@ -143,7 +142,7 @@ test('queue limits reject new work without losing previous exports; disconnect p
   const f = await fixture(t, { maxPending: 1 }); await f.client.connect(f.pairingFile);
   const first = await f.client.call('/v1/sample', { requestId: '2'.repeat(32) });
   await assert.rejects(f.client.call('/v1/sample', { requestId: '3'.repeat(32) }), /Bridge rejected/);
-  assert.equal((await f.store.queue()).length, 1);
+  assert.equal((await f.client.call('/v1/status')).pendingCount, 1);
   await f.client.disconnect(); assert.equal((await f.client.sync()).imported, 0);
   assert.equal((await f.store.pending((await f.store.config()).destinationId)).record.id, first.id);
   await f.client.connect(f.pairingFile); await f.client.sync(); assert.equal(f.vault.created, 1);
@@ -152,7 +151,7 @@ test('queue limits reject new work without losing previous exports; disconnect p
 test('browser-origin traffic and unexpected JSON are denied', async t => {
   const f = await fixture(t); await f.client.connect(f.pairingFile); const config = await f.store.config();
   const status = await new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: f.port, path: '/v1/pending', headers: {
+    const req = http.request({ socketPath: f.server.address(), path: '/v1/pending', headers: {
       Origin: 'https://example.com', Authorization: `Bearer ${config.token}`, 'X-Kodex-Vault': f.client.vaultKey,
     } }, res => { res.resume(); resolve(res.statusCode); }); req.on('error', reject); req.end();
   });
@@ -170,14 +169,13 @@ test('Markdown renderer contains remote embeds, HTML, and fence-breaking text as
   assert.throws(() => P.render({ ...item, createdAt: '2026/11/08' }));
 });
 
-test('companion listener is optional and port collisions are reported independently', async t => {
+test('companion listener is optional and socket collisions are reported independently', async t => {
   const f = await fixture(t);
   const unconfigured = join(f.root, 'Unconfigured'); await mkdir(unconfigured, { mode: 0o700 });
-  assert.equal(await startCompanion(unconfigured, f.archives, { port: 0 }), null);
-  await assert.rejects(startCompanion(f.privateRoot, f.archives, { port: f.port }), { code: 'EADDRINUSE' });
-  const optional = await startCompanion(f.privateRoot, f.archives, { port: 0 });
-  assert.equal(optional.address().address, '127.0.0.1');
-  await new Promise(resolve => optional.close(resolve));
+  assert.equal(await startCompanion(unconfigured, f.archives), null);
+  await assert.rejects(startCompanion(f.privateRoot, f.archives, { socketRoot: f.socketRoot }), { code: 'EADDRINUSE' });
+  assert.equal(f.server.address(), P.socketPath(f.socketRoot,(await f.store.config()).destinationId));
+
 });
 
 test('disconnect and folder change retain recovery receipts for already written notes', async t => {
@@ -198,7 +196,7 @@ test('legacy migration moves the only credential, preserves identity and queue, 
   const f = await fixture(t); await f.client.connect(f.pairingFile);
   await f.client.call('/v1/sample', { requestId: '6'.repeat(32) });
   const config = await f.store.config();
-  const beforeQueue = await readFile(join(f.privateRoot, 'obsidian-exports.json'));
+  const beforeQueue = await f.store.pending(config.destinationId);
   // Simulate the prior release, including a duplicate at the target from an
   // interrupted relocation. Migration must reconcile it without token changes.
   await writeFile(join(f.privateRoot, 'obsidian-companion.json'), JSON.stringify(config), { mode: 0o600 });
@@ -207,7 +205,7 @@ test('legacy migration moves the only credential, preserves identity and queue, 
   assert.equal(relocated, f.pairingFile);
   assert.deepEqual(await f.store.config(), config);
   await assert.rejects(stat(join(f.privateRoot, 'obsidian-companion.json')), { code: 'ENOENT' });
-  assert.deepEqual(await readFile(join(f.privateRoot, 'obsidian-exports.json')), beforeQueue);
+  assert.deepEqual(await f.store.pending(config.destinationId), beforeQueue);
   assert.equal((await stat(relocated)).mode & 0o777, 0o600);
   assert.equal((await stat(f.pairingsRoot)).mode & 0o777, 0o700);
   assert.equal(await migrateCompanionPairing(f.privateRoot, { pairingsRoot: f.pairingsRoot }), relocated);
@@ -279,4 +277,79 @@ test('named PDF exports identify source in catalog, note title, filename and lit
   assert.ok(text.includes(`## Source document\n\n\`\`\`text\n${documentName}`));
   const same = await f.client.call('/v1/export', { documentId: doc, archiveId: saved.id });
   assert.equal(same.status, 'delivered');assert.equal((await f.client.sync()).imported, 0);
+});
+
+test('client requires an owner-private socket directory and fails closed when the socket is absent', async t => {
+  const f = await fixture(t), config = await f.store.config();
+  const other = join(f.socketRoot,'other');
+  await mkdir(other,{mode:0o700}); await chmod(other,0o755);
+  await assert.rejects(core.request(config,f.client.vaultKey,'/v1/status',undefined,other),/private/);
+  await chmod(other,0o700);
+  await assert.rejects(core.request(config,f.client.vaultKey,'/v1/status',undefined,other),/unavailable/);
+});
+
+test('claim cannot undo a concurrent CLI revocation and stale authentication cannot claim after rotation', async t => {
+  const f = await fixture(t), config = await f.store.config();
+  const original = f.store.config.bind(f.store);
+  const read = Promise.withResolvers(), resume = Promise.withResolvers();
+  f.store.config = async () => {
+    const snapshot = await original();
+    read.resolve(); await resume.promise; return snapshot;
+  };
+  const auth = 'Bearer ' + config.token;
+  const claim = f.store.claim(f.client.vaultKey,auth);
+  await read.promise;
+  const { fork } = await import('node:child_process');
+  const cli = fork(new URL('../companion-setup.mjs',import.meta.url), ['revoke'], { cwd:f.root, silent:true });
+  const exit = new Promise((resolve,reject) => {
+    cli.once('error',reject); cli.once('exit',code => code === 0 ? resolve() : reject(Error('CLI failed: '+code)));
+  });
+  // Keep the old config read open long enough for the separate CLI to contend.
+  await new Promise(resolve => setTimeout(resolve,150));
+  assert.equal(cli.exitCode,null);
+  resume.resolve(); await claim; await exit;
+  f.store.config = original;
+  assert.equal((await original()).enabled,false);
+  await configureCompanion(f.privateRoot,'rotate');
+  await assert.rejects(f.store.claim(f.client.vaultKey,auth),{status:403});
+  assert.notEqual((await original()).token,config.token);
+});
+
+test('legacy queue migration is atomic, retries after failure and never rereads delivered payloads on idle polls', async t => {
+  const f = await fixture(t), destinationId = (await f.store.config()).destinationId;
+  const item = id => ({ version:1,id,destinationId,createdAt:new Date().toISOString(),title:'Saved',source:{kind:'sample'},
+    messages:[{ id,role:'assistant',text:'Synthetic archived reading' }] });
+  const delivered = item('d'.repeat(32)), pending = item('e'.repeat(32));
+  const legacy = join(f.privateRoot,'obsidian-exports.json');
+  const entries = [{ record:delivered,status:'delivered' }, { record:pending,status:'pending' }];
+  await writeFile(legacy,JSON.stringify({version:1,entries:[entries[0],entries[0]]}),{ mode:0o600 });
+  await assert.rejects(f.store.pending(destinationId));
+  await writeFile(legacy,JSON.stringify({version:1,entries}));
+  assert.deepEqual((await f.store.pending(destinationId)).record,pending);
+  const queue = await f.store.exports();
+  queue.db.exec("CREATE TEMP TRIGGER immutable BEFORE UPDATE ON payloads BEGIN SELECT RAISE(FAIL,'payload rewritten'); END");
+  await f.store.ack(destinationId,pending.id);
+  queue.db.exec('DROP TRIGGER immutable');
+  // A parsing sentinel proves the empty poll only consults the status index.
+  queue.db.prepare('UPDATE payloads SET body=? WHERE id=?').run('unused historical payload',delivered.id);
+  assert.deepEqual(await f.store.pending(destinationId),{pendingCount:0,blockedCount:0,record:null});
+  const fresh = new Companion(f.privateRoot,f.archives);
+  assert.equal((await fresh.pending(destinationId)).record,null);
+  (await fresh.exports()).close();
+});
+
+test('a conflicted note survives while later notes are delivered and can be retried after repair', async t => {
+  const f = await fixture(t); await f.client.connect(f.pairingFile);
+  await f.client.call('/v1/sample',{requestId:'1'.repeat(32)});
+  const {record} = await f.client.call('/v1/pending');
+  const target = 'Reading/KOdex/'+record.createdAt.slice(0,10)+' - KOdex - '+record.id+'.md';
+  await f.client.safeFolder('Reading/KOdex'); await f.vault.create(target,'User edit');
+  await f.client.call('/v1/sample',{requestId:'2'.repeat(32)});
+  await assert.rejects(f.client.sync(),/preserved/);
+  assert.equal(f.vault.created,2);
+  assert.equal(await readFile(join(f.vaultRoot,target),'utf8'),'User edit');
+  assert.deepEqual(await f.client.call('/v1/pending'),{pendingCount:1,blockedCount:1,record:null});
+  await rm(join(f.vaultRoot,target)); f.vault.files.delete(target);
+  assert.equal((await f.client.sync(true)).imported,1);
+  assert.equal((await f.client.call('/v1/status')).pendingCount,0);
 });

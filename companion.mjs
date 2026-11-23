@@ -3,6 +3,9 @@ import { lstat, open, rename, unlink, mkdir } from 'node:fs/promises';
 import { join, dirname, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { connect } from 'node:net';
+import { withPairingLock } from './private-db.mjs';
+import { ExportQueue } from './export-queue.mjs';
 import { createServer } from 'node:http';
 import { authorized } from './bridge.mjs';
 import protocol from './obsidian-kodex/protocol.cjs';
@@ -56,7 +59,10 @@ export async function companionPairingDirectory(root) {
   } catch (e) { if (e.code !== 'ENOENT') throw e; return root; }
 }
 
-export async function migrateCompanionPairing(root, { pairingsRoot = protocol.pairingsRoot(homedir()) } = {}) {
+export function migrateCompanionPairing(root, options) {
+  return withPairingLock(root, () => migrateLocked(root, options));
+}
+async function migrateLocked(root, { pairingsRoot = protocol.pairingsRoot(homedir()) } = {}) {
   await privateRoot(root);
   const currentDirectory = await companionPairingDirectory(root);
   if (currentDirectory !== root) {
@@ -87,9 +93,12 @@ export async function migrateCompanionPairing(root, { pairingsRoot = protocol.pa
   return target;
 }
 
-export async function configureCompanion(root, action = 'create', { pairingsRoot = protocol.pairingsRoot(homedir()) } = {}) {
+export function configureCompanion(root, action, options) {
+  return withPairingLock(root, () => configureLocked(root, action, options));
+}
+async function configureLocked(root, action = 'create', { pairingsRoot = protocol.pairingsRoot(homedir()) } = {}) {
   check(['create', 'rotate', 'revoke', 'migrate'].includes(action), 'Use create, rotate, revoke, or migrate');
-  if (action === 'migrate') return migrateCompanionPairing(root, { pairingsRoot });
+  if (action === 'migrate') return migrateLocked(root, { pairingsRoot });
   let config;
   if (action === 'create') {
     await privateRoot(root);
@@ -107,7 +116,7 @@ export async function configureCompanion(root, action = 'create', { pairingsRoot
     return join(directory, PAIR);
   } else {
     // Rotation/revocation automatically finishes legacy relocation first.
-    const target = await migrateCompanionPairing(root, { pairingsRoot });
+    const target = await migrateLocked(root, { pairingsRoot });
     config = pairing(await readPrivate(dirname(target), PAIR, 4096));
     config = { ...config, token: randomBytes(32).toString('hex'), enabled: action === 'rotate' };
     await writePrivate(dirname(target), PAIR, config);
@@ -123,22 +132,26 @@ export class Companion {
     const result = this.serial.then(action); this.serial = result.catch(() => {}); return result;
   }
   async config() { return pairing(await readPrivate(await companionPairingDirectory(this.root), PAIR, 4096)); }
-  async queue() {
-    let data;
-    try { data = await readPrivate(this.root, QUEUE); }
-    catch (e) { if (e.code === 'ENOENT') return []; throw e; }
-    check(keys(data, ['version', 'entries']) && data.version === 1 && Array.isArray(data.entries) && data.entries.length <= this.maxEntries, 'Invalid export queue');
-    for (const entry of data.entries) {
-      check(keys(entry, ['record', 'status']) && ['pending', 'delivered'].includes(entry.status), 'Invalid queue entry'); record(entry.record);
+  async exports() {
+    if (!this.opening) {
+      this.opening = (async () => {
+        const queue = new ExportQueue(this.root, this);
+        try {
+          await queue.migrate(async () => {
+            try { return await readPrivate(this.root, QUEUE); }
+            catch (e) { if (e.code === 'ENOENT') return undefined; throw e; }
+          });
+          return queue;
+        } catch (e) { queue.close(); throw e; }
+      })().catch(e => { this.opening = null; throw e; });
     }
-    check(new Set(data.entries.map(e => e.record.id)).size === data.entries.length, 'Duplicate export identities');
-    return data.entries;
+    return this.opening;
   }
-  async claim(vaultKey) {
+  async claim(vaultKey, token) {
     if (!KEY.test(vaultKey)) throw error(400, 'Invalid vault identity');
-    return this.mutate(async () => {
+    return withPairingLock(this.root, async () => {
       const config = await this.config();
-      if (!config.enabled) throw error(403, 'Companion pairing is revoked');
+      if (!config.enabled || !authorized(token, config.token)) throw error(403, 'Companion pairing is revoked');
       if (config.vaultKey && config.vaultKey !== vaultKey) throw error(409, 'This pairing belongs to another vault');
       if (!config.vaultKey) await writePrivate(await companionPairingDirectory(this.root), PAIR, { ...config, vaultKey });
       return { destinationId: config.destinationId };
@@ -150,7 +163,7 @@ export class Companion {
       if (!config.enabled || !config.vaultKey) throw error(409, 'Pair an Obsidian vault first');
       const sourceKey = kind === 'archive' ? `${documentId}:${archiveId}` : requestId;
       const id = digest(`${config.destinationId}:${kind}:${sourceKey}`).slice(0, 32);
-      const entries = await this.queue(), existing = entries.find(e => e.record.id === id);
+      const queue = await this.exports(), existing = queue.lookup(id);
       if (existing) return { id, status: existing.status };
       let title, messages, source;
       if (kind === 'archive') {
@@ -166,33 +179,11 @@ export class Companion {
         messages = [{ id: digest(id + ':sample').slice(0, 32), role: 'assistant', text: 'Your Obsidian vault is connected to the Mac bridge. Reading questions still go directly through the bridge to Codex.' }];
       }
       const item = record({ version: 1, id, destinationId: config.destinationId, createdAt: new Date().toISOString(), title, source, messages });
-      if (entries.length >= this.maxEntries || entries.filter(e => e.status === 'pending').length >= this.maxPending) throw error(409, 'Export queue is full; existing exports were retained');
-      entries.push({ record: item, status: 'pending' });
-      const payload = { version: 1, entries };
-      // Reserve the small status expansion for future acknowledgments so a
-      // full queue can always transition pending records to delivered.
-      if (Buffer.byteLength(JSON.stringify(payload)) + 1 + entries.filter(e => e.status === 'pending').length * 2 > this.maxBytes) throw error(409, 'Export storage limit reached');
-      await writePrivate(this.root, QUEUE, payload);
-      return { id, status: 'pending' };
+      return queue.add(item);
     });
   }
-  async pending(destinationId) {
-    const entries = await this.queue();
-    const pending = entries.filter(e => e.status === 'pending' && e.record.destinationId === destinationId);
-    return { pendingCount: pending.length, record: pending[0]?.record || null };
-  }
-  async ack(destinationId, id) {
-    return this.mutate(async () => {
-      const entries = await this.queue();
-      const entry = entries.find(e => e.record.id === id && e.record.destinationId === destinationId);
-      if (!entry) throw error(404, 'Export not found');
-      if (entry.status !== 'delivered') {
-        entry.status = 'delivered';
-        await writePrivate(this.root, QUEUE, { version: 1, entries });
-      }
-      return { id, status: 'delivered' };
-    });
-  }
+  async pending(destinationId) { return (await this.exports()).pending(destinationId); }
+  async ack(destinationId, id) { return (await this.exports()).setStatus(destinationId, id, 'delivered'); }
   async archiveList() {
     const entries = await this.archives.catalog();
     return entries.map(r => ({ documentId: r.documentId, archiveId: r.id, title: r.title, createdAt: r.createdAt, messageCount: r.messageCount,
@@ -210,9 +201,9 @@ export function companionHandler(store) {
         'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Connection': 'close' }); res.end(body);
     };
     try {
-      if (!['127.0.0.1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) || req.headers.origin || req.headers['sec-fetch-site'] ||
+      if (req.socket.remoteAddress !== undefined || req.headers.origin || req.headers['sec-fetch-site'] ||
           req.headers.forwarded || Object.keys(req.headers).some(k => k.startsWith('x-forwarded-')) ||
-          !/^127\.0\.0\.1:\d+$/.test(req.headers.host || '')) throw error(401, 'Unauthorized');
+          req.headers.host !== 'localhost') throw error(401, 'Unauthorized');
       const config = await store.config();
       if (!config.enabled || !authorized(req.headers.authorization, config.token)) throw error(401, 'Unauthorized');
       if (Date.now() - windowStart > 60000) { windowStart = Date.now(); count = 0; }
@@ -221,22 +212,28 @@ export function companionHandler(store) {
       if (!KEY.test(vaultKey || '')) throw error(401, 'Vault identity required');
       if (req.url !== '/v1/claim' && config.vaultKey !== vaultKey) throw error(403, 'Vault is not paired');
       if (req.method === 'GET' && req.url === '/v1/status') {
-        const pending = await store.pending(config.destinationId);
+        const pending = (await store.exports()).counts(config.destinationId);
         reply(200, { version: 1, destinationId: config.destinationId, pendingCount: pending.pendingCount }); return;
       }
       if (req.method === 'GET' && req.url === '/v1/pending') { reply(200, await store.pending(config.destinationId)); return; }
       if (req.method === 'GET' && req.url === '/v1/archives') { reply(200, { archives: await store.archiveList() }); return; }
-      if (req.method !== 'POST' || !['/v1/claim', '/v1/sample', '/v1/export', '/v1/ack'].includes(req.url)) throw error(404, 'Unknown endpoint');
+      if (req.method !== 'POST' || !['/v1/claim', '/v1/sample', '/v1/export', '/v1/ack', '/v1/block', '/v1/retry-blocked'].includes(req.url)) throw error(404, 'Unknown endpoint');
       if (req.headers['content-type'] !== 'application/json') throw error(415, 'JSON required');
       let size = 0; const chunks = [];
       for await (const chunk of req) {
         size += chunk.length; if (size > 4096) throw error(413, 'Request too large'); chunks.push(chunk);
       }
       let body; try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw error(400, 'Invalid JSON'); }
-      if (req.url === '/v1/claim' && keys(body, [])) { reply(200, await store.claim(vaultKey)); return; }
+      if (req.url === '/v1/claim' && keys(body, [])) { reply(200, await store.claim(vaultKey, req.headers.authorization)); return; }
       if (req.url === '/v1/sample' && keys(body, ['requestId']) && ID.test(body.requestId)) { reply(200, await store.enqueue({ kind: 'sample', requestId: body.requestId })); return; }
       if (req.url === '/v1/export' && keys(body, ['documentId', 'archiveId']) && ID.test(body.documentId) && ID.test(body.archiveId)) {
         reply(200, await store.enqueue({ kind: 'archive', ...body })); return;
+      }
+      if (req.url === '/v1/block' && keys(body, ['id']) && ID.test(body.id)) {
+        reply(200, (await store.exports()).setStatus(config.destinationId, body.id, 'blocked')); return;
+      }
+      if (req.url === '/v1/retry-blocked' && keys(body, [])) {
+        reply(200, (await store.exports()).retryBlocked(config.destinationId)); return;
       }
       if (req.url === '/v1/ack' && keys(body, ['id']) && ID.test(body.id)) { reply(200, await store.ack(config.destinationId, body.id)); return; }
       throw error(400, 'Unexpected request fields');
@@ -244,11 +241,29 @@ export function companionHandler(store) {
   };
 }
 
-export async function startCompanion(root, archives, { port = PORT } = {}) {
-  const store = new Companion(root, archives);
-  try { await store.config(); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+export async function startCompanion(root, archives, { socketRoot = protocol.socketRoot(), store = new Companion(root, archives) } = {}) {
+  let config;
+  try { config = await store.config(); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  await mkdir(socketRoot, { mode: 0o700, recursive: true });
+  await privateRoot(socketRoot);
+  const path = protocol.socketPath(socketRoot, config.destinationId);
   const server = createServer({ requestTimeout: 10000, headersTimeout: 10000, maxHeaderSize: 4096 }, companionHandler(store));
   server.maxConnections = 4; server.setTimeout(10000);
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+  await withPairingLock(root, async () => {
+    try {
+      const stat = await lstat(path);
+      check(stat.isSocket() && stat.uid === process.getuid(), 'Unsafe companion socket');
+      // Only remove an abandoned socket after confirming the listener is gone.
+      await new Promise((resolve, reject) => {
+        const probe = connect(path);
+        probe.setTimeout(1000, () => probe.destroy(new Error('Companion listener did not respond')));
+        probe.once('connect', () => { probe.destroy(); reject(Object.assign(new Error('Companion already running'), { code:'EADDRINUSE' })); });
+        probe.once('error', e => e.code === 'ECONNREFUSED' ? resolve() : reject(e));
+      });
+      await unlink(path);
+    } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(path, resolve); });
+  });
+  server.once('close', () => store.opening?.then(queue => queue.close(), () => {}));
   return server;
 }

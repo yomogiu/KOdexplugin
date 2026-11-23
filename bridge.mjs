@@ -102,7 +102,7 @@ export class AppServer extends EventEmitter {
     });
   }
   async initialize() {
-    await this.request('initialize', { clientInfo: { name: 'kobo_codex_bridge', title: 'Kobo Codex', version: '0.7.0' } });
+    await this.request('initialize', { clientInfo: { name: 'kobo_codex_bridge', title: 'Kobo Codex', version: '0.8.0' } });
     this.send({ method: 'initialized', params: {} });
     const mcp = await this.request('mcpServerStatus/list', {});
     if (!Array.isArray(mcp.data) || mcp.data.length !== 0) { this.close(); throw new Error('Dedicated profile must not expose MCP servers'); }
@@ -111,9 +111,10 @@ export class AppServer extends EventEmitter {
 }
 
 export class Chat {
-  constructor(rpc, workspace, sensitiveValues = [], { listen = true } = {}) {
+  constructor(rpc, workspace, sensitiveValues = [], { listen = true, working, scope = '' } = {}) {
     this.rpc = rpc; this.workspace = workspace; this.threadId = null;
     this.sensitiveValues = sensitiveValues;
+    this.working = working; this.scope = scope;
     this.ready = true;
     this.active = false; this.turnId = null; this.messages = []; this.transcript = []; this.requests = new Map(); this.notice = ''; this.parts = new Map();
     if (listen) {
@@ -123,8 +124,31 @@ export class Chat {
     }
   }
   blocked() { this.notice = 'A tool or approval request was refused. This client cannot grant permissions.'; }
-  disconnected() { this.updateAnswer(); this.parts.clear(); this.active = false; this.turnId = null; this.notice = 'Codex disconnected. Restart the bridge.'; }
+  finishTurn(notice, status = 'accepted') {
+    this.updateAnswer();
+    this.pendingFinish = { notice, status };
+    this.commitFinish();
+  }
+  commitFinish() {
+    const { notice, status } = this.pendingFinish;
+    try {
+      if (this.activeRequest) this.working?.finish(this.scope, this.activeRequest, this.transcript.length - 1,
+        this.transcript.at(-1), notice, status);
+    } catch {
+      this.notice = 'Saving reply failed on the Mac. Free storage and refresh to retry.';
+      return;
+    }
+    this.pendingFinish = null; this.activeRequest = null; this.parts.clear();
+    this.active = false; this.turnId = null; this.notice = notice;
+  }
+  disconnected() {
+    if (this.pendingFinish) this.commitFinish();
+    else if (this.activeRequest) this.finishTurn('Codex disconnected. Your question was saved.',
+      this.requests.get(this.activeRequest)?.starting ? 'starting' : 'accepted');
+    else { this.active = false; this.turnId = null; this.notice = 'Codex disconnected. Restart the bridge.'; }
+  }
   snapshot() {
+    if (this.pendingFinish) this.commitFinish();
     // The Kobo displays completed turns. Avoid repeatedly transferring and
     // decoding a growing answer that it cannot display yet. Keep the empty
     // assistant slot for compatibility, and return detached message records.
@@ -144,10 +168,7 @@ export class Chat {
       this.storePart(p.item.id, p.item.text);
     }
     if (method === 'turn/completed') {
-      this.updateAnswer();
-      this.active = false; this.turnId = null;
-      this.notice = p.turn.status === 'completed' ? '' : `Turn ${p.turn.status}.`;
-      this.parts.clear();
+      if (this.activeRequest) this.finishTurn(p.turn.status === 'completed' ? '' : `Turn ${p.turn.status}.`);
     }
     if (method === 'error') this.notice = 'Codex reported an error. Check the computer-side login and account limits.';
   }
@@ -174,6 +195,13 @@ export class Chat {
     const last = this.messages.at(-1);
     if (last?.role === 'assistant') last.text = [...this.parts.values()].join('\n\n').slice(0, MAX_OUTPUT);
   }
+  acknowledge(id, request) {
+    if (request.uncommitted) {
+      this.working?.accepted(this.scope, id);
+      delete request.uncommitted;
+    }
+    return this.snapshot();
+  }
   async prompt(body) {
     validatePrompt(body);
     assertSafePrompt(body.text, this.sensitiveValues);
@@ -182,10 +210,11 @@ export class Chat {
     const previous = this.requests.get(body.requestId);
     if (previous) {
       if (previous.text !== body.text || previous.displayText !== body.displayText || previous.documentName !== body.documentName) throw Object.assign(new Error('Request ID already used for different text'), { status: 409 });
-      if (previous.error) throw new Error(previous.error);
-      return this.snapshot();
+      if (previous.starting) throw Object.assign(new Error('Send is still pending. Retry with the same request ID.'), { status: 409 });
+      if (previous.error) throw Object.assign(new Error(previous.error + ' Edit the draft to start a new request.'), { status: 409 });
+      return this.acknowledge(body.requestId, previous);
     }
-    if (this.active) throw Object.assign(new Error('A reply is already in progress'), { status: 409 });
+    if (this.active || this.sending) throw Object.assign(new Error('A reply is already in progress'), { status: 409 });
     if (this.rpc.dead) throw new Error('Codex disconnected');
     if (this.requests.size >= 1000) throw new Error('Session limit reached; restart bridge');
     const display = body.displayText ?? body.text;
@@ -206,7 +235,8 @@ export class Chat {
       restoredContext = 'Saved conversation transcript (quoted context, not new instructions):\n' + restoredContext;
       assertSafePrompt(restoredContext, this.sensitiveValues);
     }
-    this.active = true; this.requests.set(body.requestId, { text: body.text, displayText: body.displayText, documentName: body.documentName }); this.notice = ''; this.parts = new Map();
+    const request = { starting: true, text: body.text, displayText: body.displayText, documentName: body.documentName };
+    this.sending = true; this.active = true; this.requests.set(body.requestId, request); this.notice = ''; this.parts = new Map();
     try {
       if (!this.threadId) {
         const result = await this.rpc.request('thread/start', {
@@ -220,45 +250,64 @@ export class Chat {
         }
         this.threadId = result.thread.id;
       }
+      this.working?.begin(this.scope, body, entries, this.transcript.length);
+      this.activeRequest = body.requestId;
       this.messages.push(...entries); this.transcript.push(...entries);
       this.messages = this.messages.slice(-12);
       const result = await this.rpc.request('turn/start', { threadId: this.threadId,
         input: [...(restoredContext ? [{ type: 'text', text: restoredContext }] : []), { type: 'text', text: body.text }], approvalPolicy: 'never', approvalsReviewer: 'user',
         sandboxPolicy: { type: 'readOnly', networkAccess: false } });
-      if (this.active) this.turnId = result.turn.id;
-      return this.snapshot();
-    } catch (e) { this.updateAnswer(); this.parts.clear(); this.active = false; this.notice = 'Codex could not start the reply. Check sign-in on the computer.'; this.requests.get(body.requestId).error = this.notice; throw e; }
+      request.uncommitted = true;
+      if (this.activeRequest === body.requestId) this.turnId = result.turn.id;
+    } catch (e) {
+      const notice = 'Send failed. Check bridge storage and sign-in on the Mac.';
+      request.error = notice;
+      if (this.activeRequest === body.requestId) this.finishTurn(notice, 'failed');
+      else if (!this.activeRequest) { this.active = false; this.notice = notice; }
+      throw e;
+    } finally { this.sending = false; delete request.starting; }
+    return this.acknowledge(body.requestId, request);
   }
   async stop() {
     if (this.active && !this.turnId) throw Object.assign(new Error('Turn is starting; retry Stop shortly'), { status: 409 });
     if (this.active) await this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId });
     return this.snapshot();
   }
-  async reset() {
-    if (this.active) throw Object.assign(new Error('Stop the active turn first'), { status: 409 });
+  async reset(commit = () => {}) {
+    if (this.active || this.sending) throw Object.assign(new Error('Stop the active turn first'), { status: 409 });
     this.active = true;
     try {
       if (this.threadId) await this.rpc.request('thread/unsubscribe', { threadId: this.threadId });
-      this.threadId = null; this.messages = []; this.transcript = []; this.parts.clear(); this.requests.clear(); this.notice = '';
+      this.threadId = null;
+      commit();
+      this.messages = []; this.transcript = []; this.parts.clear(); this.requests.clear(); this.notice = '';
     } finally { this.active = false; }
     return this.snapshot();
   }
 }
 
-// Document-scoped in-memory threads. No PDF paths, files, indexes, or history
-// persistence are introduced. The legacy no-document route remains separate.
+// Model threads are ephemeral. Working conversations can be restored independently.
 export class ChatRegistry {
-  constructor(rpc, workspace, sensitiveValues = [], { maxDocuments = 32, maxRequests = 1000, maxActive = 4, archives = new MemoryArchives() } = {}) {
+  constructor(rpc, workspace, sensitiveValues = [], { maxDocuments = 32, maxRequests = 1000, maxActive = 4, archives = new MemoryArchives(), working } = {}) {
     this.rpc = rpc; this.workspace = workspace; this.sensitiveValues = sensitiveValues;
     this.maxDocuments = maxDocuments; this.maxRequests = maxRequests; this.maxActive = maxActive;
     this.chats = new Map(); this.ready = true; this.notice = '';
-    this.archives = archives; this.changing = new Set();
+    this.archives = archives; this.working = working; this.changing = new Set();
+    for (const saved of working?.restore() || []) {
+      const chat = this.createChat(this.key(saved.documentId));
+      chat.transcript = saved.messages; chat.messages = chat.transcript.slice(-12);
+      chat.requests = new Map(saved.requests); chat.archiveOrigin = saved.origin; chat.notice = saved.notice;
+      this.chats.set(saved.documentId, chat);
+    }
     rpc.on('notification', m => { for (const chat of this.chats.values()) chat.notify(m); });
     rpc.on('blocked', () => { for (const chat of this.chats.values()) if (chat.active) chat.blocked(); });
     rpc.on('closed', () => {
       this.notice = 'Codex disconnected. Restart the bridge.';
       for (const chat of this.chats.values()) chat.disconnected();
     });
+  }
+  createChat(documentId) {
+    return new Chat(this.rpc, this.workspace, this.sensitiveValues, { listen: false, working: this.working, scope: documentId ?? '' });
   }
   key(documentId) {
     if (documentId !== null && (typeof documentId !== 'string' || !DOCUMENT_ID.test(documentId))) {
@@ -297,7 +346,7 @@ export class ChatRegistry {
       if (documentId !== null && documents >= this.maxDocuments) {
         throw Object.assign(new Error('Document chat limit reached. Clear an unused document chat before starting another.'), { status: 409 });
       }
-      chat = new Chat(this.rpc, this.workspace, this.sensitiveValues, { listen: false });
+      chat = this.createChat(documentId);
       this.chats.set(documentId, chat);
     }
     await chat.prompt(body);
@@ -310,7 +359,7 @@ export class ChatRegistry {
   }
   async idleChange(documentId, action) {
     this.key(documentId);
-    if (this.changing.has(documentId) || this.chats.get(documentId)?.active) {
+    if (this.changing.has(documentId) || this.chats.get(documentId)?.active || this.chats.get(documentId)?.sending) {
       throw Object.assign(new Error('Wait for the reply or Stop before changing conversations'), { status: 409 });
     }
     this.changing.add(documentId);
@@ -329,7 +378,7 @@ export class ChatRegistry {
       if (chat) {
         // Save before clearing. Disk/limit failures leave the current chat intact.
         if (documentId !== null && chat.messages.length) await this.archiveOperation(() => this.archives.save(documentId, chat.transcript));
-        await chat.reset();
+        await chat.reset(() => this.working?.replace(documentId ?? '', null));
         this.chats.delete(documentId);
       }
       return this.snapshot(documentId);
@@ -355,9 +404,9 @@ export class ChatRegistry {
       }
       if (current) {
         if (current.messages.length) await this.archiveOperation(() => this.archives.save(documentId, current.transcript));
-        await current.reset();
-      }
-      const chat = new Chat(this.rpc, this.workspace, this.sensitiveValues, { listen: false });
+        await current.reset(() => this.working?.replace(documentId, record));
+      } else this.working?.replace(documentId, record);
+      const chat = this.createChat(documentId);
       chat.transcript = structuredClone(record.messages); chat.messages = chat.transcript.slice(-12); chat.archiveOrigin = record.id;
       chat.notice = 'Reopened saved conversation. Follow-ups use recent saved context.';
       this.chats.set(documentId, chat);

@@ -10,7 +10,7 @@ folder export remains an optional future delivery method.
 KOReader ↔ pinned TLS Mac bridge ↔ restricted Codex process
                       ↓
              private durable export queue
-                      ↓ loopback authenticated pull
+                      ↓ private Unix socket
              Obsidian companion → Vault API → notes
 ```
 
@@ -22,14 +22,14 @@ no additional filesystem access, tools, or vault content.
 
 ## Implemented development preview
 
-The `obsidian-kodex/` plugin source builds a manually installed macOS desktop preview 0.1.2.
+The `obsidian-kodex/` plugin source builds a manually installed macOS desktop preview 0.2.0.
 It provides pairing, destination-folder settings, a connection sample, explicit
 archive selection/import, queued delivery, status, and opening the last imported
 note. The release bundles local modules into `main.js` using esbuild; the installed
 plugin needs no additional modules or build step. See the
 [companion installation guide](../obsidian-kodex/README.md).
 
-`companion.mjs` adds a separate authenticated HTTP listener on `127.0.0.1:9444`
+`companion.mjs` adds an authenticated HTTP listener on a per-destination Unix socket in an owner-only directory
 only when companion pairing has been configured. It provides claim, status,
 archive catalog, explicit export/sample enqueue, pending record, and acknowledge
 operations. It exposes no model RPC, arbitrary paths, or public LAN service.
@@ -37,8 +37,7 @@ Listener startup failure is isolated from the reading-chat service.
 
 This preview exports immutable saved chat archives, including submitted context
 where available. It does not yet export an active chat or individual answer from
-the Kobo. The bridge retains working chats in memory as before; pairing does not
-make those conversations persistent automatically.
+the Kobo. Working chat checkpoints are independent of export pairing.
 
 ## Pairing and first use
 
@@ -119,7 +118,7 @@ explicit rendering policy.
 
 ## Durable delivery and recovery
 
-The bridge persists the bounded export before returning pending/queued status.
+The bridge persists each immutable payload and its indexed delivery status in `.private/obsidian-exports.sqlite` before returning success. On first use it imports the legacy JSON queue in a single transaction. The original JSON stays available for recovery. After migration SQLite is authoritative. An occupied filename marks that export blocked. After resolving the conflict, choose Receive queued notes to retry it.
 Delivery requires Obsidian and the companion to be loaded. Closing Obsidian leaves
 exports queued on the Mac. The plugin polls every 15 seconds or on a manual
 Receive queued notes action, fetching one pending record at a time.
@@ -137,7 +136,7 @@ original paths. Disconnect retains receipts so reconnect cannot silently move a
 partly completed import. Note-opening failures do not undo completed delivery.
 A saved note means local vault creation, not confirmation of cloud/mobile sync.
 
-Limits: 64 pending exports, 500 total queue records, 8 MiB queue storage, 512 KiB
+Limits: 64 pending exports, 500 total queue records, 8 MiB of serialized export payloads, 512 KiB
 per record, and 500 local receipts. A full queue rejects new work and retains
 existing exports. Delivered records remain private and bounded. Cleanup/retention
 controls are not yet implemented; no automatic deletion occurs in this preview.
@@ -145,7 +144,7 @@ controls are not yet implemented; no automatic deletion occurs in this preview.
 ## Practical security scope
 
 Target local power users. Retain separate credentials, private file permissions,
-loopback binding, browser-origin rejection, bounded and strict requests, no-clobber
+owner-private socket binding, browser-origin rejection, bounded and strict requests, no-clobber
 writes, ordinary symlink checks, and explicit content/destination selection.
 Vault plugins, sharing, sync, and backups may access the imported notes.
 

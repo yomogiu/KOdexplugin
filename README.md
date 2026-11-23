@@ -14,7 +14,7 @@ the Mac sends the questions you submit to Codex.
 - A Kobo with KOReader already installed. Compatibility baseline:
   **Kobo Elipsa 2E with KOReader v2026.07.1**. Handwriting needs a compatible
   stylus and KOReader **2026.07 or newer**.
-- A Mac with **Node.js 22**, **OpenSSL**, macOS `sandbox-exec`, and a native
+- A Mac with **Node.js 22.13 or later in the 22.x series**, **OpenSSL**, macOS `sandbox-exec`, and a native
   **Codex CLI** installed and available on your `PATH`. The CLI version used
   during development was **0.160.0**; compatibility with other versions may vary.
 - A Codex account you can sign into through the CLI.
@@ -44,7 +44,7 @@ node --version
 node setup.mjs 192.168.1.42
 ```
 
-The Node version must start with `v22.`. Setup requires a specific private IPv4
+The bridge requires Node 22.13 or newer in the 22.x series for built-in SQLite. Setup requires a specific private IPv4
 address, rather than a hostname or `0.0.0.0`. A DHCP reservation on your router
 helps keep the Mac’s address stable.
 
@@ -143,7 +143,7 @@ a secret token; keep it private.
   **Send**. Handwriting is recognized on the Mac before the resulting text is
   submitted. **More → Preview handwriting** lets you review it first.
 - **Separate book chats:** each PDF or other book has its own conversation.
-  Reopening it resumes that chat while the Mac bridge remains running.
+  Reopening it resumes that chat across Mac bridge restarts.
   In the expanded view, **More → New chat** archives that book's conversation
   before starting a blank one.
 
@@ -155,12 +155,9 @@ book and lets you reopen one, saving the current chat first. Saved archives
 survive bridge restarts. See [chats and archives](docs/CHATS.md).
 
 Reading interactions open in a compact note. **Expand** opens the full controls
-and writing pad; **Compact** returns to the note. Drafts and unsent ink are not
-saved across KOReader restarts.
+and writing pad; **Compact** returns to the note. The reader checkpoints drafts and unsent ink locally and restores them when you reopen the composer.
 
-Working chat history is held in the Mac bridge's memory. Restarting the bridge
-clears working conversations; the saved book identity alone does not preserve
-them. Explicitly archived conversations are retained on disk.
+The bridge saves working chats in its private runtime directory. An interrupted turn retains its question. Only an explicit Send starts a fresh model turn.
 
 ## Obsidian companion preview
 
@@ -180,7 +177,7 @@ npm run pair:obsidian
    folder; create `plugins` inside it if needed.
 2. Reload Obsidian and enable **KOdex Companion** under **Settings → Community
    plugins**. Archive working book chats, then restart the Mac bridge to enable
-   its optional loopback listener.
+   its private Unix socket. Disable the old Obsidian companion before replacing it. After both components are updated, use `npm run pair:obsidian -- rotate` to retire the old TCP credential.
 3. In **Settings → KOdex Companion**, choose **Connect this vault** and enter the
    Application Support pairing path printed by the command. Keep that file
    outside the vault; Documents access is not required for pairing.

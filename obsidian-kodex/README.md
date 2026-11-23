@@ -1,12 +1,12 @@
 # KOdex Companion for Obsidian
 
-Development preview 0.1.3 for Obsidian on macOS desktop. The Mac bridge remains
+Development preview 0.2.0 for Obsidian on macOS desktop. The Mac bridge remains
 the center of the system: Kobo questions go directly to the bridge and Codex.
 This companion receives explicitly queued notes and creates them in its own vault.
 
 ## Install and pair
 
-1. Set up the KOdex Mac bridge using its repository README. Use Node 22 for bridge
+1. Set up the KOdex Mac bridge using its repository README. Use Node 22.13 or later in the 22.x series for bridge
    commands. Preserve an existing installation's pairing and private state.
 2. For a source checkout, install the build dependency once with
    `npm ci --prefix obsidian-kodex`, then run `npm run package:obsidian`.
@@ -20,8 +20,7 @@ This companion receives explicitly queued notes and creates them in its own vaul
    Companion. This is a manual development install, not a published directory entry.
 4. In the bridge repository run `npm run pair:obsidian`. It creates a dedicated
    private pairing file and prints its absolute path without displaying its token.
-   Restart the bridge to activate the optional loopback service if needed. Account
-   for working chats held in memory before restarting: archive them first.
+   Restart the bridge to activate the private socket service if needed. Archive working book chats before stopping an older bridge. For an upgrade, disable the old plugin first. After both components have been replaced, rotate the companion credential.
 5. In Obsidian's KOdex Companion settings, choose **Connect this vault**. Paste the
    Application Support pairing path and choose a notes folder (default
    `Reading/KOdex`). Do not copy the pairing file into the vault. The companion
@@ -70,8 +69,7 @@ the Mac; reading questions continue to work normally.
 Exports are snapshots, never synchronized replacements of user-edited notes.
 Filenames contain the stable export ID. Reimporting the same immutable archive
 does not create a new export. Local delivery receipts recover lost acknowledgements;
-an occupied filename with different content stops delivery and preserves both the
-existing note and queued export. No files are silently overwritten or deleted.
+an occupied filename with different content blocks that export. Other queued notes continue. Move the conflicting note to a new name, then choose **Receive queued notes** to retry. No files are silently overwritten or deleted.
 
 Changing the notes folder affects exports not yet started. An import already
 planned retains its original destination. Disconnect pauses imports and retains
@@ -84,7 +82,7 @@ Use a stable vault location for this preview.
 
 ## Privacy and local configuration
 
-The plugin connects only to `127.0.0.1:9444`. No Obsidian-facing listener is exposed
+The plugin connects through a Unix socket under the macOS account’s owner-only socket directory. No Obsidian-facing listener is exposed
 to the LAN. It has a separate credential from the Kobo and cannot send prompts to
 Codex through this service. Only explicitly requested archives and connection
 samples are queued. It does not retrieve or upload unrelated vault notes.
@@ -125,6 +123,6 @@ new exports rather than discarding earlier ones. Contact the project maintainer
 for recovery rather than deleting the private queue or receipt files.
 
 Local power-user scope: ordinary permissions, path validation, symlink checks,
-loopback authentication, bounded requests, and no-clobber writes are included.
+private socket authentication, bounded requests, and no-clobber writes are included.
 This is not a sandbox against malicious software running under your own account
 or concurrent hostile directory swaps. It inherits Obsidian's plugin permissions.

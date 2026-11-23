@@ -2,6 +2,7 @@ import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:https';
 import { AppServer, ChatRegistry, handler } from './bridge.mjs';
+import { WorkingChats } from './working-chats.mjs';
 import { DiskArchives } from './archives.mjs';
 import { privateFile, privateDirectory, sandboxProfile, resolveNativeBinary, validateBind } from './security.mjs';
 import { createEgress } from './egress.mjs';
@@ -35,7 +36,9 @@ try { await rpc.initialize(); } catch {
   rpc.close(); egress.close(); rmSync(runtime, { recursive: true, force: true });
   throw new Error('Restricted Codex startup failed. No unrestricted fallback is permitted.');
 }
-const chat = new ChatRegistry(rpc, workspace, [config.token, config.host, hostname(), root], { archives });
+const working = new WorkingChats(root);
+process.once('exit', () => working.close());
+const chat = new ChatRegistry(rpc, workspace, [config.token, config.host, hostname(), root], { archives, working });
 const ocrBinary = join(root, 'ocr-worker');
 if (existsSync(ocrBinary)) privateFile(ocrBinary);
 const recognizer = existsSync(ocrBinary) ? new LocalRecognizer(ocrBinary) : undefined;

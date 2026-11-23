@@ -84,7 +84,7 @@ module.exports = class KOdexCompanion extends Plugin {
   async sync(manual = false) {
     if (!this.connection?.state?.enabled || this.stopped) { if (manual) new Notice('Connect this vault to KOdex first.'); return; }
     try {
-      const result = await this.connection.sync();
+      const result = await this.connection.sync(manual);
       if (this.stopped) return;
       if (result.lastPath) this.lastPath = result.lastPath;
       this.updateStatus('Connected');

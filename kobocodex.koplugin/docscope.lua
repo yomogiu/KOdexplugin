@@ -29,11 +29,22 @@ function Scope.id(settings,random_bytes)
     local fingerprint=settings:readSetting("partial_md5_checksum")
     if not Scope.valid(fingerprint) then fingerprint=nil end
     local record=settings:readSetting(KEY)
-    if type(record)=="table" and Scope.valid(record.id) and record.fingerprint==fingerprint then return record.id end
-    local bytes=(random_bytes or entropy)()
-    assert(type(bytes)=="string" and #bytes==16,"Invalid document identity entropy")
-    local id=bytes:gsub(".",function(c)return string.format("%02x",c:byte())end)
+    local id
+    if type(record)=="table" and Scope.valid(record.id) then
+        if not fingerprint or record.fingerprint==fingerprint then return record.id end
+        -- Learning the first checksum must not orphan an existing draft or chat.
+        if not record.fingerprint then id=record.id end
+    end
+    if not id then
+        local bytes=(random_bytes or entropy)()
+        assert(type(bytes)=="string" and #bytes==16,"Invalid document identity entropy")
+        id=bytes:gsub(".",function(c)return string.format("%02x",c:byte())end)
+    end
     settings:saveSetting(KEY,{id=id,fingerprint=fingerprint})
+    if settings.flush and not settings:flush() then
+        settings:saveSetting(KEY,record)
+        error("Cannot save book conversation identity")
+    end
     return id
 end
 

@@ -11,6 +11,14 @@ function pairingFile(root, id) {
   check(typeof id === 'string' && ID.test(id), 'Invalid pairing destination identity');
   return path.join(root, id, PAIRING_NAME);
 }
+// Darwin socket paths have a short byte limit. Keep them independent of home paths.
+const socketRoot = () => path.join('/private/tmp', 'kodex-companion-' + process.getuid());
+function socketPath(root, id) {
+  check(typeof id === 'string' && ID.test(id), 'Invalid socket destination');
+  const file = path.join(root, id + '.sock');
+  check(Buffer.byteLength(file) <= 103, 'Private socket path is too long');
+  return file;
+}
 const digest = value => createHash('sha256').update(value).digest('hex');
 function check(condition, message) { if (!condition) throw new Error(message); }
 function keys(value, required, optional = []) {
@@ -71,4 +79,4 @@ function render(value) {
   }
   return lines.join('\n');
 }
-module.exports = { ID, KEY, PORT, MAX_RECORD, PAIRING_NAME, pairingsRoot, pairingFile, digest, check, keys, folder, pairing, record, render };
+module.exports = { socketRoot, socketPath, ID, KEY, PORT, MAX_RECORD, PAIRING_NAME, pairingsRoot, pairingFile, digest, check, keys, folder, pairing, record, render };

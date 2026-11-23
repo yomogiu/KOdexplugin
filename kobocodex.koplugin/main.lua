@@ -11,12 +11,14 @@ local ChatPanel = dofile(plugin_dir .. "/chatpanel.lua")
 local Background = dofile(plugin_dir .. "/background.lua")
 local Selection = dofile(plugin_dir .. "/selection.lua")
 local DocumentScope = dofile(plugin_dir .. "/docscope.lua")
+local Drafts = dofile(plugin_dir .. "/drafts.lua")
 local KoboCodex = WidgetContainer:extend{ name = "kobocodex", is_doc_only = false }
 
 function KoboCodex:init()
     self.ui.menu:registerToMainMenu(self)
     self.poll = function() self:refresh() end
     self.ocr_poll = function() self:recognitionStatus() end
+    self.save_draft = function() self:checkpointDraft() end
     self.auto = true
     self.state = { active=false, messages={}, notice="" }
     self:onDispatcherRegisterActions()
@@ -160,6 +162,14 @@ function KoboCodex:requestAsync(method, path, body, kind, callback)
         if self.network_ticket ~= ticket then return end
         self.network_job=nil; self.network_kind=nil; self.network_ticket=nil
         if self.viewer then self.viewer.network_kind=nil end
+        if success and path=="/v1/state" and method=="GET" and data.messages==nil then
+            local cached=self.state
+            if cached and cached.documentId==document_id and cached.revision and data.revision==cached.revision then
+                data.messages=cached.messages
+            else
+                success,data=false,"Cached conversation changed. Refresh again."
+            end
+        end
         callback(success, data)
         self:updateNetworkControls()
     end)
@@ -224,7 +234,7 @@ function KoboCodex:request(method, path, body,document_id)
     if document_id then assert(data.documentId==document_id,"Document conversation mismatch; update the Mac bridge before sending") end
     if polling and data.messages == nil then
         assert(same_document and cached.messages and data.revision == cached.revision, "Missing conversation state")
-        data.messages = cached.messages
+        -- Leave the unchanged transcript in the parent process.
     end
     return data
 end
@@ -304,6 +314,51 @@ function KoboCodex:conversationText()
     self.text_cache={messages=formatted,notice=notice,empty=empty,text=text,response_ranges=ranges}
     return text,ranges
 end
+function KoboCodex:loadDraft()
+    if self.draft_loaded then return end
+    self.draft_loaded=true
+    local ok,data=pcall(function()
+        self.draft_scope=self.ui.document and DocumentScope.id(self.ui.doc_settings,self.document_entropy) or "general"
+        return (self.draft_store or Drafts).load(self.draft_scope)
+    end)
+    if not ok then
+        self.draft_scope=nil
+        self:message("The saved draft could not be opened. Check reader storage. The existing checkpoint was preserved.")
+    elseif data then
+        self.draft=data.text; self.ink_data=data.ink; self.pen_mode=data.pen_mode
+        self.recognized_version=data.recognized_version
+        self.last_recognition=data.last_recognition
+        self.request_id=data.request_id; self.pending_text=data.pending_text
+    end
+end
+
+function KoboCodex:scheduleDraft()
+    if not self.draft_scope or self.draft_scheduled then return end
+    self.draft_scheduled=true
+    UIManager:scheduleIn(1,self.save_draft)
+end
+
+function KoboCodex:checkpointDraft()
+    if not self.draft_scope or self.draft_closed then return end
+    UIManager:unschedule(self.save_draft)
+    self.draft_scheduled=nil
+    local panel=self.viewer
+    local text=panel and panel:getInputText() or self.draft or ""
+    local ink=panel and panel.ink_data or self.ink_data
+    if ink and #ink.strokes==0 then ink=nil end
+    local pen_mode,recognized=self.pen_mode,self.recognized_version
+    if panel then pen_mode,recognized=panel.pen_mode,panel.recognized_version end
+    local ok=pcall((self.draft_store or Drafts).save,self.draft_scope,{
+        version=1,text=text,ink=ink,pen_mode=pen_mode,recognized_version=recognized,
+        last_recognition=self.last_recognition,request_id=self.request_id,pending_text=self.pending_text,
+    })
+    if not ok and not self.draft_save_failed then
+        self:message("Could not save the draft on this reader. Check available storage.")
+    end
+    self.draft_save_failed=not ok
+    return ok
+end
+
 function KoboCodex:render()
     local text,ranges = self:conversationText()
     local has_history=#(self.state.messages or {})>0 or (self.state.notice or "")~=""
@@ -311,13 +366,14 @@ function KoboCodex:render()
         self.viewer:updateConversation(text, self.state.active,ranges,has_history)
         return
     end
+    self:loadDraft()
     local panel
     local reader_location=self:saveReaderLocation()
     panel = ChatPanel:new{
         input = self.draft or "", conversation_text = text, reply_active = self.state.active,
         response_ranges=ranges,note_has_history=has_history,
         note_mode=self.note_mode~=false and self.ui.document~=nil,
-        pen_mode=self.pen_mode,ink_data=self.ink_data,
+        pen_mode=self.pen_mode,ink_data=self.ink_data,recognized_version=self.recognized_version,
         selection_context=self.selection_context,
         selection_label=self.selection_context and Selection.label(self.selection_context),
         return_to_reading=self.ui.document~=nil,
@@ -334,15 +390,18 @@ function KoboCodex:render()
         on_more = function() self:more() end,
         on_notice = function(value) self:message(value) end,
         on_ink_change = function()
+            self:scheduleDraft()
             self.last_edit=os.time()
             if panel.ink_data and #panel.ink_data.strokes==0 then self.last_recognition=nil end
         end,
-        edited_callback = function(edited) if edited then self.last_edit = os.time() end end,
+        edited_callback = function(edited) if edited then self.last_edit = os.time(); self:scheduleDraft() end end,
         on_dismiss = function(draft)
             if self.recognition_job then self.recognition_job.auto_send=false end
             self.draft = draft
             self.ink_data=panel.ink_data;self.pen_mode=panel.pen_mode
+            self.recognized_version=panel.recognized_version
             if self.viewer == panel then self.viewer = nil end
+            self:checkpointDraft()
             UIManager:unschedule(self.poll)
             UIManager:unschedule(self.ocr_poll)
             self:restoreReaderLocation(reader_location)
@@ -373,6 +432,7 @@ function KoboCodex:action(path)
             if self.selection_context then self.selection_context.sent=false end
             self.display_prompts=nil;self.display_prompt_order=nil
             self.pending_text=nil;self.request_id=nil;self.stop_after_send=nil
+            self:checkpointDraft()
         end
         self.state = data
         if self.viewer then self:render() end
@@ -400,6 +460,7 @@ function KoboCodex:send(text,options)
     end
     if not preserve then self.draft=text end
     self.pending_text=request_text
+    if self:checkpointDraft()==false then return end
     if panel then panel.follow_tail=true end
     local ink_version = panel and panel.ink_data and panel.ink_data.version
     local prompt_body={text=request_text,requestId=self.request_id}
@@ -426,6 +487,7 @@ function KoboCodex:send(text,options)
             else ink.strokes={};ink.version=ink.version+1 end
             if current then current.recognized_version=nil end
         end
+        self:checkpointDraft()
         if context then context.sent=true end
         if current then UIManager:setDirty(current,function() return "ui",current.compact and current.dialog_frame.dimen or nil end) end
         self.state=data
@@ -495,6 +557,7 @@ function KoboCodex:recognitionStatus()
         panel.recognized_version=job.version;panel:updateControls()
         self.draft=combined
         self.last_recognition={text=combined,base=existing}
+        self:checkpointDraft()
         UIManager:setDirty(panel,"ui")
         if job.auto_send then
             if draft_unchanged then self:send(combined)
@@ -547,6 +610,7 @@ function KoboCodex:reopenChat(id)
         -- enter the reopened one. Draft and ink stay in the same composer.
         self.selection_context=nil;self.display_prompts=nil;self.display_prompt_order=nil
         self.pending_text=nil;self.request_id=nil;self.stop_after_send=nil
+        self:checkpointDraft()
         self.state=data
         if self.viewer then self.viewer:setSelectionContext(nil);self:render() end
         self:schedulePoll()
@@ -589,6 +653,7 @@ function KoboCodex:onCloseDocument()
     end
     self.selection_highlight=nil
     self:hide()
+    self.draft_closed=true
     self.selection_context=nil
 end
 function KoboCodex:onExit()

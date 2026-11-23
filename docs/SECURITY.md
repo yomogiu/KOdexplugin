@@ -14,7 +14,7 @@ your Mac account or Kobo.
 | Mac → Codex process | Local stdio with a dedicated profile, empty temporary workspace, restricted environment, and mandatory macOS sandbox. |
 | Codex → OpenAI | Authenticated loopback CONNECT proxy carrying upstream TLS. Only the configured official hosts on port 443 are permitted; private/reserved addresses are rejected. |
 | Handwriting → recognizer | Bounded vectors sent to a separate Mac-local Apple Vision worker with no network access or Codex-profile access. |
-| Obsidian → bridge | Authenticated HTTP on 127.0.0.1:9444 with a separate companion credential; no LAN-facing Obsidian service or model RPC. |
+| Obsidian → bridge | Authenticated HTTP over a Unix socket in an owner-only directory with a separate companion credential; no LAN-facing Obsidian service or model RPC. |
 
 The egress allowlist is `chatgpt.com`, `auth.openai.com`, and `api.openai.com`.
 The proxy refuses other hosts, plaintext forwarding, alternate ports, and upstream
@@ -98,8 +98,8 @@ A local vault save does not confirm that cloud sync has delivered the note elsew
 
 ## Retention and remaining limits
 
-Working chats remain in bridge memory. Explicit archives survive restarts and contain
-reader questions, submitted context, and assistant responses. Model runtime logs/state
+Working chats and explicit archives survive restarts in private local storage and contain
+reader questions, submitted context, and assistant responses. The reader also checkpoints unsent drafts and ink in its local KOReader settings directory. Model runtime logs/state
 use a private temporary directory removed on clean shutdown; a forced exit can leave
 private temporary files. Authentication remains in the dedicated profile. See
 [chats and archives](CHATS.md) for retention and capacity limits.

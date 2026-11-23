@@ -1,10 +1,10 @@
 {
   "name": "kobo-codex-bridge",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "engines": {
-    "node": "22.x"
+    "node": ">=22.13.0 <23"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",

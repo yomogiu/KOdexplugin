@@ -36,12 +36,14 @@ function localPath(value) {
   P.check(typeof value === 'string' && value.length <= 4096 && path.isAbsolute(value) && !/[\x00-\x1f\x7f-\x9f]/.test(value), 'Use an absolute local file path');
   return path.resolve(value);
 }
-function request(config, vaultKey, route, body, transport = http) {
+async function request(config, vaultKey, route, body, socketRoot = P.socketRoot()) {
   P.pairing(config); P.check(config.enabled, 'Pairing was revoked');
+  await privateDirectory(socketRoot);
+  const socketPath = P.socketPath(socketRoot, config.destinationId);
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? null : JSON.stringify(body);
-    const req = transport.request({ hostname: '127.0.0.1', port: config.port, path: route, method: payload === null ? 'GET' : 'POST',
-      headers: { Authorization: `Bearer ${config.token}`, 'X-Kodex-Vault': vaultKey,
+    const req = http.request({ socketPath, path: route, method: payload === null ? 'GET' : 'POST',
+      headers: { Host: 'localhost', Authorization: `Bearer ${config.token}`, 'X-Kodex-Vault': vaultKey,
         ...(payload === null ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }) } }, res => {
       let size = 0; const chunks = [];
       res.on('data', chunk => { size += chunk.length; if (size > 1024 * 1024) req.destroy(new Error('Bridge response too large')); else chunks.push(chunk); });
@@ -58,6 +60,10 @@ function request(config, vaultKey, route, body, transport = http) {
     req.on('error', () => reject(new Error('Mac bridge unavailable. Exports remain queued on the Mac.')));
     req.end(payload);
   });
+}
+
+function requireAvailable(condition, message) {
+  if (!condition) throw Object.assign(new Error(message), { code: 'EXPORT_CONFLICT' });
 }
 
 class Connection {
@@ -153,7 +159,7 @@ class Connection {
       current = path.join(current, component);
       try {
         const stat = await fs.lstat(current);
-        P.check(stat.isDirectory() && !stat.isSymbolicLink(), 'Destination contains a link or a non-folder');
+        requireAvailable(stat.isDirectory() && !stat.isSymbolicLink(), 'Destination contains a link or a non-folder');
       } catch (e) { if (e.code !== 'ENOENT') throw e; }
     }
     let rel = '';
@@ -174,17 +180,17 @@ class Connection {
       receipt = { path: `${this.state.folder}/${item.createdAt.slice(0, 10)} - KOdex - ${name ? name + ' - ' : ''}${item.id}.md`, hash, stage: 'planned' };
       await this.save({ ...this.state, receipts: { ...this.state.receipts, [item.id]: receipt } });
     }
-    P.check(receipt.hash === hash, 'Export content changed unexpectedly');
+    requireAvailable(receipt.hash === hash, 'Export content changed unexpectedly');
     if (receipt.stage !== 'written') {
       await this.safeFolder(receipt.path.slice(0, receipt.path.lastIndexOf('/')));
       const target = path.join(this.vaultRoot, receipt.path);
       let existing = false;
-      try { const stat = await fs.lstat(target); P.check(stat.isFile() && !stat.isSymbolicLink(), 'Export filename is occupied'); existing = true; }
+      try { const stat = await fs.lstat(target); requireAvailable(stat.isFile() && !stat.isSymbolicLink(), 'Export filename is occupied'); existing = true; }
       catch (e) { if (e.code !== 'ENOENT') throw e; }
       const file = this.vault.getAbstractFileByPath(receipt.path);
       if (existing || file) {
-        P.check(file && typeof file.extension === 'string', 'Export filename is occupied');
-        P.check(P.digest(await this.vault.read(file)) === hash, 'An existing or edited note occupies this export filename; it was preserved');
+        requireAvailable(file && typeof file.extension === 'string', 'Export filename is occupied');
+        requireAvailable(P.digest(await this.vault.read(file)) === hash, 'An existing or edited note occupies this export filename; it was preserved');
       } else await this.vault.create(receipt.path, markdown);
       receipt = { ...receipt, stage: 'written' };
       await this.save({ ...this.state, receipts: { ...this.state.receipts, [item.id]: receipt } });
@@ -192,15 +198,25 @@ class Connection {
     await this.call('/v1/ack', { id: item.id });
     return receipt.path;
   }
-  async sync() {
+  async sync(retryBlocked = false) {
     if (this.busy || !this.state?.enabled) return { imported: 0 };
-    this.busy = true; let imported = 0, lastPath = null;
+    this.busy = true; let imported = 0, lastPath = null, conflict;
     try {
+      if (retryBlocked) await this.call('/v1/retry-blocked', {});
       for (let i = 0; i < 64; i++) {
         const pending = await this.call('/v1/pending');
-        if (!pending.record) break;
-        lastPath = await this.deliver(pending.record); imported++;
+        if (!pending.record) {
+          if (pending.blockedCount && !conflict) conflict = new Error('An import conflicts with an existing note. Resolve it and choose Receive queued notes.');
+          break;
+        }
+        try { lastPath = await this.deliver(pending.record); imported++; }
+        catch (e) {
+          if (e.code !== 'EXPORT_CONFLICT') throw e;
+          await this.call('/v1/block', { id: pending.record.id });
+          conflict = e;
+        }
       }
+      if (conflict) throw conflict;
       return { imported, lastPath };
     } finally { this.busy = false; }
   }
