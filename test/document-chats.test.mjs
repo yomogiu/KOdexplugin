@@ -134,7 +134,13 @@ test('real HTTPS routes enforce document isolation, scoped empty reset, auth, an
   const path = (id, operation) => `/v1/documents/${id}/${operation}`;
   assert.equal((await request(path(A, 'state'), 'GET', undefined, 'bad')).status, 401);
   assert.deepEqual((await request(path(A, 'state'))).body, { documentId: A, active: false, messages: [], notice: '' });
-  assert.equal((await request(path(A, 'prompt'), 'POST', prompt('PDF A question'))).status, 200);
+  const send = await request(path(A, 'prompt'), 'POST', prompt('PDF A question'));
+  assert.equal(send.status, 200);
+  assert.ok(send.body.revision && send.body.longPoll);
+  const firstPoll = await request(path(A, 'state'), 'GET', undefined, 'test-token', send.body.revision);
+  assert.equal(firstPoll.body.messages, undefined);
+  assert.equal(firstPoll.body.active, true);
+  assert.deepEqual((await request(path(B, 'state'), 'GET', undefined, 'test-token', send.body.revision)).body.messages, []);
   assert.equal((await request(path(B, 'state'))).body.messages.length, 0);
   assert.equal((await request('/v1/state')).body.messages.length, 0);
   assert.equal((await request(path(B, 'reset'), 'POST', {})).status, 200);
@@ -142,6 +148,7 @@ test('real HTTPS routes enforce document isolation, scoped empty reset, auth, an
   rpc.answer(registry.chats.get(A), 'A answer');
   assert.equal((await request(path(A, 'state'))).body.messages.at(-1).text, 'A answer');
   const full = (await request(path(A, 'state'), 'GET', undefined, 'test-token', '0')).body;
+  assert.notEqual(full.revision, send.body.revision);
   const compact = (await request(path(A, 'state'), 'GET', undefined, 'test-token', full.revision)).body;
   assert.equal(compact.messages, undefined);
   assert.equal(compact.active, false);

@@ -6,7 +6,9 @@ Reading interactions use a compact note by default. Expand opens the full-screen
 
 **Tools → Kobo Codex** reopens the same conversation without a new selection. The **Resume Codex chat** Dispatcher action can be assigned in KOReader's gesture settings; the plugin does not replace existing bindings. Ask/Explain close the native selection menu with its keep-highlight option, leaving the temporary source mark visible behind the note and on return. KOReader retains control of the temporary selection's ordinary lifetime. Permanent annotations still require the native Highlight action.
 
-While a document is open, Ask Codex opens a small note-like dialog with the native composer focused and the keyboard ready. Its empty state contains a title, optional one-line passage-preview button, question input and Read / Keys / Expand / Send controls. It does not allocate or display an empty transcript. The book remains visible around the dialog, and background gestures are consumed so they cannot turn pages through the note.
+While a document is open, Ask Codex opens a small note-like dialog with the native composer focused and the keyboard ready. Its empty state contains a title, optional one-line passage-preview button, question input and Read / Keys / Expand / Listen / Send controls. It does not allocate or display an empty transcript. The book remains visible around the dialog, and background gestures are consumed so they cannot turn pages through the note.
+
+Listen starts a separate voice question. Once the Mac confirms recording, the chat and keyboard disappear so you can read the passage. A black circle blinks between solid and hollow on a white square in the upper-right corner. Tap the square to stop and send the question with the quote or page. Hold it to discard the recording. Touches elsewhere leave the page in place. The chat returns with the keyboard hidden and the draft intact.
 
 Send submits the current question through the existing non-blocking, pinned transport. Until acknowledgment, the draft stays editable; newer edits are preserved. The same Send button becomes Stop during submission/generation. The first acknowledged question grows the same dialog to include read-only history. Completed answers appear beneath their questions, above the separate editable follow-up input. Questions and answers never become part of the editable input widget. Long answers open at their beginning; manually scrolled history retains its reading anchor. Responses remain hidden until the turn ends.
 
@@ -17,6 +19,8 @@ The input uses KOReader's native focus/cursor behavior. No periodic cursor anima
 Expand keeps the same panel, hides the keyboard, and gives the transcript the available screen height for reading. Keys explicitly shows or hides the keyboard; tapping the composer also opens it. More hides the keyboard before opening the modal Conversation menu, which consumes input above the chat and includes Back to chat. Closing that menu leaves the keyboard hidden. Handwriting uses the expanded writing surface. Compact returns to the smaller dialog with the keyboard ready and retains draft, cursor and unsent ink. A pending OCR job must finish or be cancelled before switching modes. Generic chat from the file manager keeps the full-size layout.
 
 ## Rendering and sizing
+
+While recording, each successful microphone poll toggles the circle and refreshes only the 44 × 44 scaled square. The panel stays open to retain the selection and draft. It stops painting the editor and detaches the pen until the chat returns.
 
 Compact width is 86% of the shorter screen dimension. The history view's total target height is the smaller of 55% of screen height or 78% of the space above the keyboard. The empty note sizes to its controls and input. Portrait/landscape, keyboard visibility and the optional passage line are included in sizing. Touch controls retain the native dimensions.
 

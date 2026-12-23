@@ -149,7 +149,12 @@ test('real HTTPS API denies bad auth, browser origins, arbitrary RPC, large bodi
   assert.equal((await req('/command/exec', { method: 'POST', body: {} })).status, 404);
   assert.equal((await req('/v1/prompt', { method: 'POST', body: 'x'.repeat(70001) })).status, 413);
   assert.equal((await req('/v1/prompt', { method: 'POST', body: '{' })).status, 400);
-  assert.equal((await req('/v1/prompt', { method: 'POST', body: prompt })).status, 200);
+  const sent = await req('/v1/prompt', { method: 'POST', body: prompt });
+  assert.equal(sent.status, 200);
+  assert.ok(sent.body.revision && sent.body.longPoll);
+  const unchanged = await req('/v1/state', { extraHeaders: { 'x-kodex-revision': sent.body.revision } });
+  assert.equal(unchanged.body.revision, sent.body.revision);
+  assert.equal(unchanged.body.messages, undefined, 'the first poll must not repeat the prompt transcript');
   rpc.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: 'thread', delta: 'Incremental reply' } });
   const waiting = (await req('/v1/state')).body;
   assert.equal(waiting.messages.at(-1).text, '');
@@ -200,9 +205,17 @@ test('bounded long polls wake on completion, clean up on cancellation, and cap w
     } }, res);
     return { res, done };
   };
-  const first = request(); await first.done;
-  assert.equal(first.res.body.longPoll, true);
-  const revision = first.res.body.revision;
+  // A retried Send returns the full acknowledgment, even with a revision.
+  let ack;
+  await serve({ method: 'POST', url: '/v1/prompt', headers: {
+    authorization: 'Bearer token', 'content-type': 'application/json',
+  }, async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(prompt)); } }, {
+    writeHead: status => assert.equal(status, 200), end: data => { ack = JSON.parse(data); },
+  });
+  assert.equal(ack.longPoll, true);
+  assert.deepEqual(ack.messages, chat.snapshot().messages);
+  const revision = ack.revision;
+  assert.ok(revision);
   const baseline = rpc.listenerCount('notification');
   const pending = Array.from({ length: 4 }, () => request(revision, true));
   assert.ok(pending.every(p => !p.res.body));
@@ -210,8 +223,11 @@ test('bounded long polls wake on completion, clean up on cancellation, and cap w
   assert.equal(excess.res.status, 429);
   pending[0].res.destroyed = true; pending[0].res.emit('close'); await pending[0].done;
   assert.equal(rpc.listenerCount('notification'), baseline + 3);
+  const snapshots = test.mock.method(chat, 'snapshot');
   rpc.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: 'other', delta: 'unrelated' } });
   rpc.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: 'thread', delta: 'Finished answer' } });
+  assert.equal(snapshots.mock.callCount(), 0, 'hidden deltas should not rebuild snapshots for waiting clients');
+  snapshots.mock.restore();
   assert.ok(pending.slice(1).every(p => !p.res.body), 'deltas do not wake complete-only clients');
   rpc.emit('notification', { method: 'turn/completed', params: { threadId: 'thread', turn: { status: 'completed' } } });
   await Promise.all(pending.map(p => p.done));

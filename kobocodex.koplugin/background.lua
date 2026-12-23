@@ -75,7 +75,9 @@ function Background.run(task, callback)
             end
             return
         end
-        UIManager:scheduleIn(0.05, job.collect)
+        -- Keep the low wake-up rate during network waits. Once data starts
+        -- flowing, yield between chunks without a 50 ms pause per pipeful.
+        UIManager:scheduleIn(available > 0 and 0.005 or 0.05, job.collect)
     end
     UIManager:scheduleIn(0.05, job.collect)
     return job

@@ -27,6 +27,7 @@ separate from other Codex or ChatGPT conversations.
 
 | Data | Storage and lifetime |
 | --- | --- |
+| Native book thread | The dedicated Mac Codex profile holds the session. The private working database maps book and archive IDs to Codex thread IDs. |
 | Working conversation | Private Mac database `.private/working-chats.sqlite` stores questions, retry IDs, and completed answers. |
 | Saved book conversation | Private files on the Mac; retained across bridge restarts. |
 | Draft and unsent ink | Local per-chat JSON in KOReader’s settings directory. Edits are checkpointed at one-second intervals and on close and send. |
@@ -36,10 +37,31 @@ separate from other Codex or ChatGPT conversations.
 A restart restores the last committed conversation. An interrupted send retains its question and an interruption notice. Completed answers are committed before display. A hard stop can lose partial output from an unfinished reply. New chat creates a separate archive snapshot. Deleting a book's native KOReader settings can
 also lose its route to the saved conversations, so preserve those settings.
 
-Reopening displays saved text without a model request. The next explicit Send starts
-a fresh restricted model thread and supplies up to 64000 recent characters of saved
-context. Older context can be omitted. This restores reading context, not a previous
-server-side model session. The sensitive-text guard checks replayed context too.
+Reopening displays local messages immediately. After restart, the next question
+uses `thread/resume` on the Mac. A successful resume supplies only the new prompt.
+New chat clears the current binding after saving the book conversation. The
+next question then starts a new thread. An unchanged archive retains its binding
+while you browse history. Once you continue a snapshot, only the latest version
+of that conversation can resume its native thread.
+
+### Long conversations
+
+There is no exchange limit. Codex automatically compacts the native thread at
+the model's default token threshold. Older details can be summarized. Compaction
+keeps the same thread ID and leaves the Mac's local transcript intact.
+The bridge reads the last 12 messages at startup and looks up retry IDs in
+SQLite as needed. Sending a follow-up does not replay or scan the entire chat.
+
+### Transcript fallback
+
+Older chats created with temporary threads, missing native sessions and earlier
+snapshots of a continued conversation need recovery. KOdex asks before creating
+a replacement thread. **Recover and send** submits the pending question with
+up to 256,000 recent characters of history (UTF-16 code units) including source
+text, keeping question and answer pairs together. The sensitive-text guard
+checks the replay. Cancel preserves the saved chat. Network failures, an
+unexpected thread ID and unsafe sandbox responses never trigger recovery.
+The file-manager chat retains its existing transcript replay behaviour.
 
 The Kobo displays the most recent 12 messages. Archives can contain older exchanges
 within their storage bounds; browsing every archived message on the Kobo is not yet
@@ -58,9 +80,10 @@ They are plaintext local files with owner-only permissions, not encrypted backup
 The model cannot directly access this directory. Keep it out of shared source and
 public backups; see [security and privacy](SECURITY.md).
 
-Limits are 50 archives per book, 500 overall, 128 MiB overall, and 3 MB or 200 messages
-per archive. Working chats reserve enough space for a reply before accepting another
-question. Reaching a limit rejects new work rather than silently deleting archives.
+The Mac keeps up to 50 archives per book and 500 overall, sharing 128 MiB.
+These quotas apply when saving a snapshot. If the full transcript cannot fit,
+New chat and reopening another archive leave the current conversation in place.
+You can continue asking questions while the working database has disk space.
 There is no archive-deletion UI yet; selected archive files can be removed on the
 Mac while the bridge is stopped, with a private backup if needed.
 
@@ -94,7 +117,12 @@ retained submitted-context wrapper. There are no unscoped history/reopen routes 
 caller-selected model thread IDs. Older incompatible bridges are rejected without
 falling back to shared chat.
 
-The registry allows 32 document chats, 1000 aggregate remembered request IDs, and four
+An unavailable book thread returns HTTP 409 with a short-lived `recoveryToken`.
+The Kobo submits it only on confirmation with the same book and prompt. Tokens
+expire after five minutes and are never stored in the journal. Recovery keeps
+the existing retry ID. A bridge restart invalidates outstanding confirmations.
+
+The registry allows 32 document chats and four
 simultaneous model operations. It does not evict another book to admit new work.
 General state exposes running-reply and pending-change counts for safe maintenance.
 

@@ -3,6 +3,26 @@
 local Transport = {}
 local function normalize(s) return (s:gsub(":", ""):lower()) end
 
+-- Preserve socket error codes across the worker pipe. Only known connection
+-- failures are transient. Never classify a TLS pin, HTTP or config error by
+-- matching words in its description.
+local function ioResult(value, reason)
+    if not value then error(reason or "Bridge I/O failed", 0) end
+    return value
+end
+
+function Transport.connectionMessage(reason)
+    if reason == "connection refused" then
+        return "The connection was refused. Check that the Mac bridge is running."
+    elseif reason == "network is unreachable" or reason == "host is unreachable" or reason == "no route to host" then
+        return "Can't reach the Mac. Check Wi-Fi and the Mac's address."
+    elseif reason == "timeout" or reason == "wantread" or reason == "wantwrite" then
+        return "The Mac bridge timed out. Check Wi-Fi and make sure the Mac is awake."
+    elseif reason == "closed" or reason == "connection reset by peer" or reason == "broken pipe" then
+        return "Lost the connection to the Mac. Check Wi-Fi and restart the bridge if needed."
+    end
+end
+
 function Transport.request(config, method, path, body, revision, wait)
     assert(type(config) == "table", "Missing connection.json")
     assert(type(config.host) == "string" and config.host:match("^[%w][%w%.%-]*$"), "Invalid host")
@@ -16,7 +36,7 @@ function Transport.request(config, method, path, body, revision, wait)
     local scoped=id and #id==32 and ((method=="GET" and (operation=="state" or operation=="history")) or
         (method=="POST" and (operation=="prompt" or operation=="stop" or operation=="reset" or operation=="reopen")))
     assert(scoped or (method == "GET" and (path == "/v1/state" or path == "/v1/recognize")) or
-        (method == "POST" and (path == "/v1/prompt" or path == "/v1/stop" or path == "/v1/reset" or path == "/v1/recognize")), "Invalid operation")
+        (method == "POST" and (path == "/v1/prompt" or path == "/v1/stop" or path == "/v1/reset" or path == "/v1/recognize" or path == "/v1/voice")), "Invalid operation")
     assert(revision == nil or (type(revision) == "string" and #revision <= 64 and revision:match("^[%w%-]+$")), "Invalid revision")
     assert(wait == nil or (wait == true and method == "GET" and (path == "/v1/state" or operation == "state")), "Invalid wait")
     body = body or ""
@@ -27,28 +47,32 @@ function Transport.request(config, method, path, body, revision, wait)
     local ok, result = pcall(function()
         conn = assert(socket.tcp())
         conn:settimeout(3)
-        assert(conn:connect(config.host, config.port))
+        ioResult(conn:connect(config.host, config.port))
         -- Trust is the exact USB-installed certificate pin, not the CA store.
         conn = assert(ssl.wrap(conn, { mode = "client", protocol = "tlsv1_2", verify = "none", options = "all",
             ciphers = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384" }))
         conn:settimeout(3)
-        assert(conn:dohandshake())
+        ioResult(conn:dohandshake())
         local cert = assert(conn:getpeercertificate(), "Missing server certificate")
         local digest = normalize(assert(cert:digest("sha256"), "SHA-256 certificate pinning is unavailable"))
-        assert(digest == config.fingerprint, "Server certificate mismatch. No token or prompt was sent.")
+        if digest ~= config.fingerprint then
+            error("Server certificate mismatch. No token or prompt was sent. Check the USB pairing file.", 0)
+        end
         -- Nothing application-level has been transmitted before this point.
         local request = method .. " " .. path .. " HTTP/1.1\r\nHost: " .. config.host .. ":" .. config.port ..
             (wait and "\r\nX-Kodex-Wait: 1" or "") .. (revision and "\r\nX-Kodex-Revision: " .. revision or "") .. "\r\nAuthorization: Bearer " .. config.token .. "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " .. #body .. "\r\n\r\n" .. body
         local deadline = socket.gettime() + 8
-        local function budget()
+        local function budget(awaiting_prompt)
             local remaining = deadline - socket.gettime()
-            assert(remaining > 0, "Bridge request timed out")
-            conn:settimeout(math.min(3, remaining))
+            if remaining <= 0 then error("timeout", 0) end
+            -- A cold thread/start and turn/start can exceed one socket timeout.
+            -- Allow the first response byte the remaining request budget.
+            conn:settimeout(awaiting_prompt and remaining or math.min(3, remaining))
         end
         local i = 1
         while i <= #request do
             budget()
-            local last = assert(conn:send(request, i))
+            local last = ioResult(conn:send(request, i))
             assert(last >= i, "Incomplete send")
             i = last + 1
         end
@@ -56,8 +80,8 @@ function Transport.request(config, method, path, body, revision, wait)
         local function line()
             local chars = {}
             while true do
-                budget()
-                local ch = assert(conn:receive(1))
+                budget(header_bytes == 0 and (path == "/v1/prompt" or operation == "prompt"))
+                local ch = ioResult(conn:receive(1))
                 header_bytes = header_bytes + 1
                 assert(header_bytes <= 8192, "Response headers too large")
                 if ch == "\n" then return table.concat(chars):gsub("\r$", "") end
@@ -80,7 +104,7 @@ function Transport.request(config, method, path, body, revision, wait)
         local chunks, size = {}, 0
         while size < len do
             budget()
-            local chunk = assert(conn:receive(math.min(8192, len - size)))
+            local chunk = ioResult(conn:receive(math.min(8192, len - size)))
             size = size + #chunk; chunks[#chunks + 1] = chunk
         end
         return { status = status, body = table.concat(chunks) }

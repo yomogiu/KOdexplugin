@@ -28,3 +28,28 @@ assert(not c.first_page and not Selection.prompt('Explain',c):find('/body/',1,tr
 assert(Selection.sameLocation({{page=12,zoom=2,offset={x=4,y=8}}},{{page=12,zoom=2,offset={x=4,y=8}}}))
 assert(not Selection.sameLocation({{page=12}},{{page=13}}))
 print('Selection checks passed: exact Unicode/multicolumn text, detached capture, numeric physical-page provenance, no paths/boxes/metadata/xpointers in prompts, byte bounds, follow-up deduplication, view-context comparison')
+
+local ui={paging={},document=document,getCurrentPage=function() return 42 end}
+function document:getPageTextBoxes(n)
+ assert(n==42)
+ return {{{word='First'},{word='line.'}},{{word='中文'}},size=900}
+end
+local snapshot=assert(Selection.currentPage(ui))
+assert(snapshot.text=='First line.\n中文' and snapshot.first_page==42)
+assert(Selection.prompt('Why?',snapshot):find('BEGIN CURRENT PAGE\nFirst line.\n中文',1,true))
+assert(Selection.prompt('Again?',context,true):find(context.text,1,true))
+for _,boxes in ipairs({{},{{{word=' '}}},{{{word=string.rep('é',6001)}}}}) do
+ document.getPageTextBoxes=function()return boxes end
+ assert(not Selection.currentPage(ui))
+end
+document.getPageTextBoxes=function()error('unavailable')end
+assert(not Selection.currentPage(ui))
+package.loaded.device={screen={getWidth=function()return 1404 end,getHeight=function()return 1872 end}}
+ui.rolling={};ui.paging=nil
+function document:getTextFromPositions(a,b,quiet)
+ assert(a.x==0 and a.y==0 and b.x==1404 and b.y==1872 and quiet)
+ return {text='visible text',pos0='do not send'}
+end
+local rolling=assert(Selection.currentPage(ui))
+assert(rolling.visible and rolling.text=='visible text' and not rolling.pos0)
+print('Current page checks passed for native PDF words, rolling text, failed extraction and UTF-8 limits')

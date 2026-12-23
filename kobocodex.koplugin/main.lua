@@ -13,10 +13,12 @@ local Selection = dofile(plugin_dir .. "/selection.lua")
 local DocumentScope = dofile(plugin_dir .. "/docscope.lua")
 local Drafts = dofile(plugin_dir .. "/drafts.lua")
 local KoboCodex = WidgetContainer:extend{ name = "kobocodex", is_doc_only = false }
+dofile(plugin_dir .. "/voice.lua")(KoboCodex, Selection)
+local RETRY_DELAYS = {1, 3}
 
 function KoboCodex:init()
     self.ui.menu:registerToMainMenu(self)
-    self.poll = function() self:refresh() end
+    self.poll = function() if self.auto and self.viewer then self:refresh() end end
     self.ocr_poll = function() self:recognitionStatus() end
     self.save_draft = function() self:checkpointDraft() end
     self.auto = true
@@ -35,8 +37,11 @@ end
 function KoboCodex:onResumeCodex()
     if self.reader_closing then return true end
     self:render()
-    local panel=self.viewer
+    local panel,ticket=self.viewer,{}
+    self.refresh_ticket=ticket
     NetworkMgr:runWhenConnected(function()
+        if self.refresh_ticket~=ticket then return end
+        self.refresh_ticket=nil
         if self.viewer==panel and not self.reader_closing then self:refresh(true) end
     end)
     return true
@@ -104,12 +109,13 @@ end
 function KoboCodex:previewSelection()
     local context=self.selection_context
     if not context then return end
-    local status=context.sent and "This passage was sent in this conversation. Detaching it does not erase chat history." or
-        "This passage and its page reference will be sent with your question when you tap Send or Explain."
+    local status=context.sent and "This passage was sent in this conversation. Voice questions include it again. Detach to use the current page." or
+        "This passage and its page reference will be sent with your question when you tap Send, Explain or the recording circle."
     self:showOverlay(require("ui/widget/textviewer"),{title=Selection.source(context),
         text=status.."\n\n"..context.text,show_menu=false})
 end
 function KoboCodex:detachSelection()
+    self:cancelVoice()
     self.selection_context=nil
     if self.viewer then self.viewer:setSelectionContext(nil) end
 end
@@ -135,30 +141,38 @@ function KoboCodex:addToMainMenu(items)
         callback = function() return self:onResumeCodex() end }
 end
 function KoboCodex:updateNetworkControls()
-    if self.viewer then self.viewer:setNetworkStatus(self.network_kind) end
+    if self.viewer and not self.viewer.dismissed then self.viewer:setNetworkStatus(self.network_kind, self.poll_status) end
 end
-function KoboCodex:requestAsync(method, path, body, kind, callback)
+function KoboCodex:cancelRefresh()
+    UIManager:unschedule(self.poll)
+    self.refresh_ticket=nil
+    self.poll_retries=nil
+    self.poll_status=nil
+    if self.network_kind=="refreshing" then
+        local job=self.network_job
+        self.network_ticket=nil; self.network_job=nil; self.network_kind=nil
+        if job then job:cancel() end
+    end
+end
+function KoboCodex:requestAsync(method, path, body, kind, callback, wait)
     -- Resolve/save the book ID in the parent, before forking. A settings write
     -- in the worker would only modify its private copy of KOReader's tables.
     local document_id
     if self.ui.document and DocumentScope.isChat(path) then
         local ok,value=pcall(DocumentScope.id,self.ui.doc_settings,self.document_entropy)
-        if not ok then callback(false,value);return true end
+        if not ok then callback(false,value);self:updateNetworkControls();return true end
         document_id=value
     end
     -- Commands supersede a read. Its late result must never overwrite the
     -- state returned by Send/Stop/reset. At most one worker is kept alive.
-    if self.network_kind then
-        if self.network_kind ~= "refreshing" or method == "GET" then return false end
-        self.network_job:cancel()
-    end
+    if self.voice_job and kind~="voice" then return false end
+    if self.network_kind and (self.network_kind ~= "refreshing" or kind == "refreshing") then return false end
+    if kind ~= "refreshing" then self:cancelRefresh() end
     local ticket = {}
     self.network_ticket = ticket
     self.network_kind = kind
     self:updateNetworkControls()
-    local ok, job = pcall(self.run_background or Background.run, function()
-        return self:request(method, path, body,document_id)
-    end, function(success, data)
+    local function finish(success, data)
         if self.network_ticket ~= ticket then return end
         self.network_job=nil; self.network_kind=nil; self.network_ticket=nil
         if self.viewer then self.viewer.network_kind=nil end
@@ -171,21 +185,28 @@ function KoboCodex:requestAsync(method, path, body, kind, callback)
             end
         end
         callback(success, data)
+        -- Preview can temporarily take the worker from a running reply.
+        if kind=="recognizing" and not self.recognition_job and not self.network_kind then self:schedulePoll() end
         self:updateNetworkControls()
-    end)
+    end
+    local ok, job = pcall(self.run_background or Background.run, function()
+        return self:request(method, path, body, document_id, wait)
+    end, finish)
     if ok then
         if self.network_ticket==ticket then self.network_job=job end
     else
-        self.network_kind=nil; self.network_ticket=nil
-        if self.viewer then self.viewer.network_kind=nil end
-        callback(false, job)
-        self:updateNetworkControls()
+        finish(false, job)
     end
     return true
 end
-function KoboCodex:requestError(data)
+function KoboCodex:requestError(data, sending)
     -- Never open a popup over the book after the chat was dismissed.
-    if self.viewer then self:message(tostring(data)) end
+    if not self.viewer then return end
+    local message=Transport.connectionMessage(data)
+    if message and sending then
+        message=message.." Send wasn't confirmed. Check the chat with More → Refresh before trying again."
+    end
+    self:message(message or tostring(data))
 end
 function KoboCodex:message(text)
     self:showOverlay(InfoMessage, { text = text })
@@ -217,20 +238,28 @@ function KoboCodex:showOverlay(widget_class, options)
     UIManager:show(widget)
     return widget
 end
-function KoboCodex:request(method, path, body,document_id)
-    local f = assert(io.open(plugin_dir .. "/connection.json", "rb"), "Install connection.json by USB first")
+function KoboCodex:request(method, path, body,document_id,wait)
+    local f = io.open(plugin_dir .. "/connection.json", "rb")
+    if not f then error("Install connection.json by USB first", 0) end
     local raw = f:read(8193); f:close()
-    assert(raw and #raw <= 8192, "Invalid connection file")
-    local config = json.decode(raw)
+    if not raw or #raw>8192 then error("Invalid connection.json. Copy the pairing file again by USB.", 0) end
+    local decoded,config = pcall(json.decode,raw)
+    if not decoded or type(config)~="table" then error("Invalid connection.json. Copy the pairing file again by USB.", 0) end
     local cached = self.state
     local polling = method == "GET" and path == "/v1/state"
     local same_document = cached and cached.documentId == document_id
     local revision = polling and (same_document and cached.revision or "0") or nil
     local response = Transport.request(config, method, DocumentScope.path(path,document_id), body, revision,
-        polling and same_document and cached.active and cached.longPoll and true or nil)
-    local data = json.decode(response.body)
-    if document_id and response.status==404 then error("Update the Mac bridge to use this chat feature") end
-    assert(response.status == 200, "Bridge: " .. tostring(data.error or response.status))
+        wait and polling and same_document and cached.active and cached.longPoll and true or nil)
+    if response.status==401 then error("The Mac rejected the device token. Check the USB pairing file.",0) end
+    if document_id and response.status==404 then error("Update the Mac bridge to use this chat feature",0) end
+    local valid,data = pcall(json.decode,response.body)
+    if not valid or type(data)~="table" then error("Invalid reply from the Mac bridge. Check its version.",0) end
+    if response.status==409 and document_id and path=="/v1/prompt" and data.documentId==document_id
+        and type(data.recoveryToken)=="string" and #data.recoveryToken==36 and data.recoveryToken:match("^[a-f0-9%-]+$") then
+        return {recoveryToken=data.recoveryToken}
+    end
+    if response.status~=200 then error("Bridge: " .. tostring(data.error or response.status),0) end
     if document_id then assert(data.documentId==document_id,"Document conversation mismatch; update the Mac bridge before sending") end
     if polling and data.messages == nil then
         assert(same_document and cached.messages and data.revision == cached.revision, "Missing conversation state")
@@ -238,24 +267,43 @@ function KoboCodex:request(method, path, body,document_id)
     end
     return data
 end
-function KoboCodex:schedulePoll()
+function KoboCodex:schedulePoll(retry_delay)
     UIManager:unschedule(self.poll)
-    if self.viewer and self.state and self.state.active and self.auto then
-        UIManager:scheduleIn(self.state.longPoll and 0.05 or 3, self.poll)
+    if self.viewer and self.auto and (retry_delay or self.state.active) then
+        UIManager:scheduleIn(retry_delay or (self.state.longPoll and 0.05 or 3), self.poll)
     end
 end
 function KoboCodex:refresh(open)
     UIManager:unschedule(self.poll)
     if not open and not self.viewer then return end
-    if open then self:render() end
-    if self.network_kind then self:schedulePoll(); return end
+    if open then self:cancelRefresh(); self:render() end
+    if self.network_kind then return end
     self:requestAsync("GET", "/v1/state", nil, "refreshing", function(ok, data)
-        if not ok then self:requestError(data); return end
+        -- Retry only a read, even if the cached chat was idle when opened.
+        -- A failed Send may already have reached the Mac.
+        if not ok and self.viewer and self.auto and Transport.connectionMessage(data) then
+            local attempt=(self.poll_retries or 0)+1
+            if RETRY_DELAYS[attempt] then
+                self.poll_retries=attempt
+                self.poll_status="reconnecting…"
+                self:schedulePoll(RETRY_DELAYS[attempt])
+                return
+            end
+        end
+        self.poll_retries=nil
+        if not ok then
+            self.poll_status="refresh failed"
+            self:requestError(data)
+            return
+        end
+        -- This confirms a successful bridge read, not a persistent connection.
+        -- Use a fixed timestamp so the clock never drives an e-ink repaint.
+        self.poll_status=not data.active and os.date("refreshed %H:%M") or nil
         self.state = data
         if self.selection_context and #(data.messages or {})==0 and not data.active then self.selection_context.sent=false end
         if self.viewer then self:render() end
         self:schedulePoll()
-    end)
+    end, not open and not self.poll_retries)
 end
 function KoboCodex:rememberPrompt(wire_text,question,context)
     if wire_text==question then return end
@@ -268,7 +316,7 @@ function KoboCodex:rememberPrompt(wire_text,question,context)
         end
     end
     local name=DocumentScope.name(self.ui.document)
-    self.display_prompts[wire_text]=question.."\n\nPassage: "..Selection.source(context)..(name and "\n\nDocument: "..name or "")
+    self.display_prompts[wire_text]=question..(context.current_page and "\n\nPage: " or "\n\nPassage: ")..Selection.source(context)..(name and "\n\nDocument: "..name or "")
 end
 function KoboCodex:conversationText()
     local cached = self.text_cache or {messages={}}
@@ -379,6 +427,8 @@ function KoboCodex:render()
         return_to_reading=self.ui.document~=nil,
         on_selection_preview=function() self:previewSelection() end,
         on_selection_detach=function() self:detachSelection() end,
+        on_listen = self.ui.document and function() self:toggleVoice() end,
+        on_cancel_voice = function() self:cancelVoice() end,
         on_send = function(value) self:submit(value) end,
         on_stop = function()
             if self.recognition_job and self.recognition_job.auto_send then
@@ -396,13 +446,14 @@ function KoboCodex:render()
         end,
         edited_callback = function(edited) if edited then self.last_edit = os.time(); self:scheduleDraft() end end,
         on_dismiss = function(draft)
+            self:cancelVoice()
             if self.recognition_job then self.recognition_job.auto_send=false end
             self.draft = draft
             self.ink_data=panel.ink_data;self.pen_mode=panel.pen_mode
             self.recognized_version=panel.recognized_version
             if self.viewer == panel then self.viewer = nil end
             self:checkpointDraft()
-            UIManager:unschedule(self.poll)
+            self:cancelRefresh()
             UIManager:unschedule(self.ocr_poll)
             self:restoreReaderLocation(reader_location)
         end,
@@ -427,7 +478,10 @@ function KoboCodex:action(path)
     if self.network_kind and self.network_kind~="refreshing" then return end
     if path=="/v1/reset" and self.recognition_job then self.recognition_job.auto_send=false end
     self:requestAsync("POST", path, "{}", path=="/v1/stop" and "stopping" or "resetting", function(ok, data)
-        if not ok then self:requestError(data); return end
+        if not ok then
+            if path=="/v1/stop" and Transport.connectionMessage(data) then self:schedulePoll() end
+            self:requestError(data); return
+        end
         if path=="/v1/reset" then
             if self.selection_context then self.selection_context.sent=false end
             self.display_prompts=nil;self.display_prompt_order=nil
@@ -440,6 +494,7 @@ function KoboCodex:action(path)
     end)
 end
 function KoboCodex:send(text,options)
+    if self.voice_job then return end
     local preserve=options and options.preserve_composer
     if self.network_kind and self.network_kind~="refreshing" then return end
     if self.state and self.state.active then self:message("Wait for the reply or tap Stop first."); return end
@@ -449,11 +504,12 @@ function KoboCodex:send(text,options)
         self:recognize(true);return
     end
     if not text:match("%S") then return end
-    local context=self.selection_context
+    local voice_context=options and options.voice_context
+    local context=voice_context or self.selection_context
     if context and context.document~=self.ui.document then
         self:message("This passage belongs to another document. Detach it or select a passage from the current document.");return
     end
-    local request_text=Selection.prompt(text,context)
+    local request_text=Selection.prompt(text,context,voice_context~=nil)
     if #request_text > 16000 then self:message("The question and attached passage exceed 16000 UTF-8 bytes. Shorten the question or detach the passage."); return end
     if request_text ~= self.pending_text or not self.request_id then
         self.request_id = tostring(os.time()) .. "_" .. tostring(math.random(100000000, 999999999))
@@ -465,11 +521,33 @@ function KoboCodex:send(text,options)
     local ink_version = panel and panel.ink_data and panel.ink_data.version
     local prompt_body={text=request_text,requestId=self.request_id}
     prompt_body.documentName=DocumentScope.name(self.ui.document)
-    if request_text~=text then prompt_body.displayText=text.."\n\nPassage: "..Selection.source(context) end
-    self:requestAsync("POST", "/v1/prompt", json.encode(prompt_body), "sending", function(ok, data)
+    if request_text~=text then prompt_body.displayText=text..(context.current_page and "\n\nPage: " or "\n\nPassage: ")..Selection.source(context) end
+    local document=self.ui.document
+    local attachment=self.selection_context
+    local function submitted(ok, data)
         local stop = self.stop_after_send
         self.stop_after_send=nil
-        if not ok then self:requestError(data); return end
+        if not ok then self:requestError(data,true); return end
+        if data.recoveryToken then
+            -- No turn has started. Only confirm this exact pending question.
+            local function still_current()
+                return panel and self.viewer==panel and not self.reader_closing and self.ui.document==document
+                    and self.selection_context==attachment and self.request_id==prompt_body.requestId
+                    and self.pending_text==request_text and (preserve or panel:getInputText()==text)
+            end
+            if stop or not still_current() then return end
+            if prompt_body.recoveryToken then self:message("Recovery expired. Retry your question.");return end
+            self:showOverlay(ConfirmBox,{
+                text="The original Codex thread is unavailable. Start a new thread with recent saved messages and send this question? Cancel keeps this chat unchanged.",
+                ok_text="Recover and send",
+                ok_callback=function()
+                    if not still_current() then return end
+                    prompt_body.recoveryToken=data.recoveryToken
+                    self:requestAsync("POST","/v1/prompt",json.encode(prompt_body),"sending",submitted)
+                end,
+            })
+            return
+        end
         self:rememberPrompt(request_text,text,context)
         self.request_id=nil; self.pending_text=nil
         -- Input remains editable while sending. Clear only the acknowledged
@@ -494,9 +572,11 @@ function KoboCodex:send(text,options)
         if current then self:render() end
         self:schedulePoll()
         if stop and data.active then self:action("/v1/stop") end
-    end)
+    end
+    self:requestAsync("POST","/v1/prompt",json.encode(prompt_body),"sending",submitted)
 end
 function KoboCodex:recognize(auto_send)
+    if self.voice_job then return end
     if self.network_kind and self.network_kind~="refreshing" then return end
     local panel=self.viewer
     if not panel or not panel.ink_data or panel.ink_busy then return end
@@ -534,7 +614,7 @@ function KoboCodex:recognitionStatus()
             return
         end
         if not ok then
-            panel:setRecognizing(false);self.recognition_job=nil;self:message(tostring(data));return
+            panel:setRecognizing(false);self.recognition_job=nil;self:requestError(data);return
         end
         if data.jobId~=self.recognition_job.id then
             panel:setRecognizing(false);self.recognition_job=nil;self:message("Recognition expired. Tap Send to try again.");return
@@ -625,10 +705,11 @@ function KoboCodex:more()
         {{ text = "Preview handwriting",
             enabled=(self.viewer and self.viewer.ink_data and not self.viewer.ink_busy and #self.viewer.ink_data.strokes>0) and true or false,
             callback = choose(function() self:recognize(false) end) }},
-        {{ text = "Refresh", callback = choose(function() self:refresh(true) end) }},
+        {{ text = "Refresh", callback = choose(function() self:onResumeCodex() end) }},
         {{ text = self.auto and "Pause reply updates" or "Resume reply updates", callback = choose(function()
-            self.auto = not self.auto; self:schedulePoll()
-            if self.auto then self:refresh(true) end
+            self.auto = not self.auto
+            if self.auto then self:onResumeCodex()
+            else self:cancelRefresh(); self:updateNetworkControls() end
         end) }},
         {{ text = "Latest message", callback = choose(function() if self.viewer then self.viewer:latest() end end) }},
         {{ text = "New chat", callback = choose(function()
@@ -643,6 +724,7 @@ function KoboCodex:more()
     table.insert(buttons,{{text="Back to chat",callback=choose(function() end)}})
     menu = self:showOverlay(ButtonDialog, { title = "Conversation", buttons = buttons })
 end
+function KoboCodex:onSuspend() self:cancelVoice() end
 function KoboCodex:onCloseWidget() self:hide() end
 function KoboCodex:onCloseDocument()
     self.reader_closing=true

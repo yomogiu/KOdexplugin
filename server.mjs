@@ -7,6 +7,7 @@ import { DiskArchives } from './archives.mjs';
 import { privateFile, privateDirectory, sandboxProfile, resolveNativeBinary, validateBind } from './security.mjs';
 import { createEgress } from './egress.mjs';
 import { hostname } from 'node:os';
+import { Voice } from './voice.mjs';
 import { LocalRecognizer } from './recognition.mjs';
 import { startCompanion } from './companion.mjs';
 
@@ -42,12 +43,22 @@ const chat = new ChatRegistry(rpc, workspace, [config.token, config.host, hostna
 const ocrBinary = join(root, 'ocr-worker');
 if (existsSync(ocrBinary)) privateFile(ocrBinary);
 const recognizer = existsSync(ocrBinary) ? new LocalRecognizer(ocrBinary) : undefined;
+const voiceBinary = join(root, 'voice-worker');
+const voiceConfig = join(root, 'voice-input.json');
+const menuBar = process.argv[2] === '--menu-bar';
+let voice;
+if (menuBar) {
+  const { menuVoice } = await import('./menu-voice.mjs');
+  voice = menuVoice(voiceConfig, close);
+} else if (existsSync(voiceBinary) && existsSync(voiceConfig)) {
+  voice = new Voice(privateFile(voiceBinary), privateFile(voiceConfig));
+}
 const account = await rpc.request('account/read', { refreshToken: false });
 chat.ready = Boolean(account.account);
 if (!chat.ready) chat.notice = 'Sign in to the separate Codex profile on the computer, then restart the bridge.';
 const server = createServer({ key: readFileSync(join(root, 'server.key')), cert: readFileSync(join(root, 'server.crt')),
   minVersion: 'TLSv1.2', ciphers: 'ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384',
-  honorCipherOrder: true, requestTimeout: 10000, headersTimeout: 10000, maxHeaderSize: 8192 }, handler(chat, config.token, { recognizer }));
+  honorCipherOrder: true, requestTimeout: 10000, headersTimeout: 10000, maxHeaderSize: 8192 }, handler(chat, config.token, { recognizer, voice }));
 server.maxConnections = 8;
 server.setTimeout(35000, socket => socket.destroy());
 server.on('tlsClientError', () => {});
@@ -59,11 +70,17 @@ try {
 let closing = false;
 function close() {
   if (closing) return; closing = true;
-  rpc.close(); egress.close(); recognizer?.close(); server.closeAllConnections(); server.close();
+  voice?.close(); rpc.close(); egress.close(); recognizer?.close(); server.closeAllConnections(); server.close();
   companion?.closeAllConnections(); companion?.close();
   rmSync(runtime, { recursive: true, force: true });
 }
-server.on('error', () => { console.error('Bridge listener failed.'); close(); process.exitCode = 1; });
+server.on('error', error => {
+  if (menuBar && error.code === 'EADDRINUSE') console.log('port-in-use');
+  console.error('Bridge listener failed.'); close(); process.exitCode = 1;
+});
 rpc.on('closed', () => { if (!closing) { console.error('Codex disconnected; stopping bridge.'); close(); } });
-server.listen(config.port, config.host, () => console.log(`Restricted Kobo bridge listening over TLS on port ${config.port}.`));
+server.listen(config.port, config.host, () => console.log(menuBar
+  ? (chat.ready ? 'ready' : 'sign-in-required')
+  : `Restricted Kobo bridge listening over TLS on port ${config.port}.`));
 process.on('SIGINT', close); process.on('SIGTERM', close);
+if (menuBar) voice.connect();

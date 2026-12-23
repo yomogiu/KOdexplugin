@@ -32,7 +32,20 @@ function device.input:registerStylusCallback(callback)self.stylus_callback=callb
 function device.input:unregisterStylusCallback()self.stylus_callback=nil end
 package.preload.device=function()return device end
 package.preload['ui/widget/container/inputcontainer']=function()
- local c=class();function c:getSize()return self.dimen end;return c
+ local c=class()
+ function c:getSize()return self.dimen end
+ function c:handleEvent(event)
+  local g=event.args[1]
+  for name,ranges in pairs(self.ges_events)do
+   for _,range in ipairs(ranges)do
+    local r=range.range()
+    if range.ges==g.ges and g.pos.x>=r.x and g.pos.x<r.x+r.w and g.pos.y>=r.y and g.pos.y<r.y+r.h then
+     return self['on'..name](self,nil,g)
+    end
+   end
+  end
+ end
+ return c
 end
 package.preload['ui/geometry']=function()return{new=function(_,t)return t end}end
 package.preload['ui/gesturerange']=function()return{new=function(_,t)return t end}end
@@ -179,7 +192,9 @@ panel:setInputText('Draft message')
 local original=panel._input_widget
 panel:onSwitchFocus(original)
 assert(panel._input_widget==original,'tap must finish before relayout')
-original.cursor=4;ui.ticks[1]()
+original.cursor=4
+-- The initial connection timestamp can queue a title paint before focus.
+for i=1,#ui.ticks do ui.ticks[i]() end
 assert(panel.keyboard_visible and panel:getInputText()=='Draft message'and panel._input_widget.cursor==4)
 assert(panel.transcript_height==tall-600,'transcript must shrink by keyboard height')
 local composer=panel._input_widget;local shown=#ui.shown
@@ -514,7 +529,7 @@ read=workers[#workers]
 assert(plugin.network_kind=='refreshing'and #ui.dirty==dirty,'polling must not redraw status or wait for typing to stop')
 local shown=#ui.shown
 plugin:hide();complete(read)
-assert(not plugin.viewer and #ui.shown==shown,'late poll must not reopen chat')
+assert(read.cancelled and not plugin.viewer and #ui.shown==shown,'close must cancel the poll and ignore its late result')
 
 -- Close/reopen during Send retains the draft until acknowledgment, then
 -- clears only the acknowledged text. A late failure preserves retry identity.
@@ -884,7 +899,7 @@ assert(note.note_mode and note.compact and not note.covers_fullscreen)
 assert(note:handleEvent({handler='onGesture'})==true,'visible book must not receive taps/swipes through the note')
 assert(note.width<screen.w and note.dialog_frame:getSize().h<screen.h/2 and not note.show_transcript)
 assert(note.input_face.size==18 and not note.transcript,'empty note must not allocate an invisible transcript')
-assert(#note.buttons==1 and #note.buttons[1]==4 and note.button_table:getButtonById('expand')and not note.button_table:getButtonById('stop'))
+assert(#note.buttons==1 and #note.buttons[1]==5 and note.button_table:getButtonById('listen') and note.button_table:getButtonById('expand')and not note.button_table:getButtonById('stop'))
 note:onShow();ui.ticks[#ui.ticks]()
 assert(note.keyboard_visible and note._input_widget.focused~=false,'note must open with the native composer focused and keyboard ready')
 note:setInputText('Question with 中文 and the word Codex')
@@ -1145,7 +1160,12 @@ function connection:settimeout()end
 function connection:connect()return true end
 function connection:dohandshake()return true end
 function connection:getpeercertificate()return{digest=function()return config.fingerprint end}end
-function connection:send(payload,first)request_line=payload:match('^(.-)\r\n');return #payload end
+function connection:send(payload,first)
+ request_line=payload:match('^(.-)\r\n')
+ self.wait=payload:find('\r\nX-Kodex-Wait: 1\r\n',1,true)~=nil
+ self.revision=payload:match('\r\nX%-Kodex%-Revision: ([^\r]+)')
+ return #payload
+end
 function connection:receive(n)local data=response:sub(offset,offset+n-1);offset=offset+n;return data end
 function connection:close()end
 package.loaded.socket={tcp=function()return connection end,gettime=function()return 1 end}
@@ -1160,6 +1180,18 @@ local function actual_request(id)
  return Plugin.request(againA,'GET','/v1/state',nil,id)
 end
 assert(actual_request(idA).documentId==idA and request_line=='GET /v1/documents/'..idA..'/state HTTP/1.1')
+do (function()
+ local saved=response_data
+ local token='12345678-1111-2222-3333-444444444444'
+ local function recovery_request(document)
+  response_data={error='Confirm recovery',documentId=document,recoveryToken=token}
+  response='HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}';offset=1
+  return Plugin.request(againA,'POST','/v1/prompt','{}',idA)
+ end
+ assert(recovery_request(idA).recoveryToken==token)
+ assert(not pcall(recovery_request,idB),'a different book cannot offer recovery')
+ response_data=saved
+end)() end
 do (function()
  local cached={{role='assistant',text=string.rep('x',500000)}}
  againA.state={documentId=idA,messages=cached,revision='unchanged'}
@@ -1177,8 +1209,30 @@ response_data={documentId=idB,active=false,messages={},notice=''}
 assert(not pcall(actual_request,idA),'wrong-document response must be rejected')
 status=404;response_data={error='Unknown endpoint'}
 local ok,err=pcall(actual_request,idA);assert(not ok and tostring(err):find('Update the Mac bridge',1,true))
+status=401;ok,err=pcall(actual_request,idA);assert(not ok and tostring(err):find('device token',1,true))
 status=200;response_data={active=false,messages={},notice=''}
 actual_request(nil);assert(request_line=='GET /v1/state HTTP/1.1','general chat remains separately addressable')
+do (function()
+ local reader=scopedReader(settingsA,1)
+ reader.request=Plugin.request
+ reader.state={documentId=idA,messages={},active=true,longPoll=true,revision='from-send'}
+ reader:render()
+ local function finish()
+  offset=1
+  response_data={documentId=idA,active=true,longPoll=true,revision='from-send'}
+  reader:finish()
+  assert(connection.revision=='from-send')
+ end
+ reader:refresh();finish();assert(connection.wait,'first automatic poll must wait on the acknowledged revision')
+ reader:refresh(true);finish();assert(not connection.wait,'manual refresh must return immediately')
+ local saved_connect=connection.connect
+ connection.connect=function()return nil,'timeout' end
+ reader:refresh();reader:finish()
+ assert(reader.poll_retries==1 and ui.scheduled[reader.poll])
+ connection.connect=saved_connect
+ reader.poll();finish();assert(not connection.wait and not reader.poll_retries,'recovery must check state immediately')
+ reader:hide()
+end)() end
 io.open=io_open;json_module.decode=decode;package.loaded.socket=saved_socket;package.loaded.ssl=saved_ssl
 print('Per-document client checks passed: parent-side ID creation, independent reader instances, A/B/A resume, document-only reset, no missing-ID fallback, actual scoped TLS URLs, response identity check, legacy bridge refusal and general chat separation')
 
@@ -1265,3 +1319,281 @@ do (function()
  assert(buffer.decode(disk[idA]).text=='','accepted draft must not return after restart')
 end)() end
 print('Recovery checks passed: scoped draft/ink restore, accepted draft clearing, metadata-only worker results')
+
+do (function()
+ local reader=scopedReader(bookSettings(),8)
+ reader:onResumeCodex()
+ local note=reader.viewer
+ note:setInputText('Keep editing')
+ local shown=#ui.shown
+ local function fail(reason)
+  assert(#reader.jobs==1)
+  table.remove(reader.jobs,1).callback(false,reason)
+ end
+ local function choose(label)
+  reader:more()
+  button(ui.shown[#ui.shown],label).callback()
+ end
+ for _,delay in ipairs({1,3})do
+  fail('timeout')
+  assert(#ui.shown==shown and note.display_title:find('reconnecting',1,true))
+  assert(ui.scheduled[reader.poll] and ui.delays[reader.poll]==delay)
+  reader.poll()
+ end
+ fail('connection refused')
+ assert(#ui.shown==shown+1 and ui.shown[#ui.shown].text:find('bridge is running',1,true))
+ assert(not ui.scheduled[reader.poll] and note.display_title:find('refresh failed',1,true))
+ assert(note:getInputText()=='Keep editing' and note.button_table:getButtonById('send').enabled)
+ choose('Refresh');fail('closed')
+ assert(ui.delays[reader.poll]==1)
+ reader.poll();reader:finish()
+ assert(not reader.poll_retries and not ui.scheduled[reader.poll] and note.display_title:match('refreshed %d%d:%d%d$'))
+ assert(reader.calls[1].path=='/v1/state' and note:getInputText()=='Keep editing')
+ for _,reason in ipairs({'Server certificate mismatch','Bridge: timeout','Invalid connection.json'})do
+  reader:refresh(true);fail(reason)
+  assert(not ui.scheduled[reader.poll] and ui.shown[#ui.shown].text==reason)
+ end
+ reader:refresh(true);fail('closed')
+ reader:send('Keep editing')
+ local id=reader.request_id
+ assert(not ui.scheduled[reader.poll] and reader.network_kind=='sending')
+ fail('timeout')
+ assert(id and reader.request_id==id and note:getInputText()=='Keep editing')
+ assert(not ui.scheduled[reader.poll] and #reader.jobs==0 and ui.shown[#ui.shown].text:find('Refresh',1,true))
+ reader.state.active=true;reader:refresh();fail('timeout')
+ reader:action('/v1/stop')
+ assert(not ui.scheduled[reader.poll] and reader.network_kind=='stopping')
+ fail('closed')
+ assert(ui.scheduled[reader.poll] and #reader.jobs==0,'an uncertain Stop must resume state reads only')
+ reader.poll();assert(reader.network_kind=='refreshing');fail('timeout')
+ choose('Pause reply updates')
+ assert(not ui.scheduled[reader.poll] and not reader.poll_retries)
+ choose('Resume reply updates')
+ local stale=table.remove(reader.jobs,1)
+ stale.cancel=function(job)job.cancelled=true end
+ choose('Pause reply updates')
+ stale.callback(false,'timeout')
+ assert(stale.cancelled and not ui.scheduled[reader.poll] and not reader.network_kind)
+ local wifi
+ local connected=network.runWhenConnected
+ network.runWhenConnected=function(_,callback)wifi=callback end
+ choose('Resume reply updates');choose('Pause reply updates');wifi()
+ assert(#reader.jobs==0,'late Wi-Fi callback must respect Pause')
+ choose('Refresh');reader:hide();wifi()
+ assert(#reader.jobs==0 and not reader.viewer,'manual refresh must respect Close')
+ network.runWhenConnected=connected
+ reader:render();choose('Resume reply updates');fail('closed')
+ reader:hide()
+ assert(not ui.scheduled[reader.poll] and not reader.poll_retries)
+end)() end
+print('Connection recovery checks passed: bounded read retries, manual refresh, pause, close, draft retention and no automatic Send')
+
+-- Run the real reader callbacks and prompt path with a simulated local mic.
+do (function()
+ local function paintIndicator(panel,filled)
+  local square,circle
+  panel.painted=nil
+  panel:paintTo({
+   paintRect=function(_,x,y,w,h,color)
+    assert(not square and color==bb.COLOR_WHITE and x+w==screen.w and y==0 and w==h and w<=screen:scaleBySize(48))
+    square={x=x,y=y,w=w,h=h}
+   end,
+   paintBorder=function(_,x,y,w,h,thickness,color)
+    assert(x==square.x and y==square.y and w==square.w and h==square.h and thickness>0 and color==bb.COLOR_BLACK)
+   end,
+   paintCircle=function(_,x,y,r,color,width)
+    assert(x==square.x+square.w/2 and y==square.h/2 and r<square.w/2 and color==bb.COLOR_BLACK)
+    assert(width>0 and (width==r)==filled)
+    circle=true
+   end,
+  },0,0)
+  assert(square and circle and not panel.painted and not panel.covers_fullscreen and not panel.chat_paint_task)
+ end
+ local function gesture(panel,kind,x,y)
+  local g={ges=kind,pos={x=x or screen.w-22,y=y or 22}}
+  assert(panel:handleEvent({handler='onGesture',args={g}})==true)
+ end
+ local function fixture(quote)
+  local reader=scopedReader(bookSettings(),47)
+  reader.ui.paging={}
+  reader.ui.document.is_pdf=true
+  reader.ui.getCurrentPage=function()return 23 end
+  reader.ui.document.getPageTextBoxes=function(_,number)
+   assert(number==23 and not quote)
+   return {{{word='page-only'},{word='text'}}}
+  end
+  if quote then reader.selection_context={text=quote,sent=true,document=reader.ui.document,first_page=8,last_page=8,is_pdf=true} end
+  reader:render()
+  local original=reader.request
+  local actions={}
+  function reader:request(method,path,body,id)
+   if path~='/v1/voice' then return original(self,method,path,body,id) end
+   assert(method=='POST' and not id and not body.text and not body.documentName)
+   actions[#actions+1]=body.action
+   assert(body.action=='start' or body.jobId=='abc')
+   if body.action=='stop' then self.stopped=true end
+   local phase=({start='starting',stop='transcribing',cancel='cancelled',poll=self.stopped and 'complete' or 'listening'})[body.action]
+   return {jobId='abc',status=phase,text=phase=='complete' and 'My question?' or nil}
+  end
+  local function tap(id)
+   local button=reader.viewer.button_table:getButtonById(id)
+   assert(button.enabled~=false,id..' disabled')
+   button.callback()
+  end
+  return reader,tap,actions
+ end
+ local function begin(reader,tap)
+  local panel=reader.viewer
+  stack={panel}
+  tap('listen')
+  assert(panel.voice_phase=='starting' and not panel.voice_indicator)
+  assert(panel.button_table:getButtonById('send').text=='Cancel')
+  reader:finish()
+  assert(ui.scheduled[reader.voice_job.poll])
+  reader.voice_job.poll();reader:finish()
+  assert(panel.voice_phase=='listening' and not panel.keyboard_visible and ui.dirty[#ui.dirty].widget=='all')
+  paintIndicator(panel,true)
+  local before=#ui.dirty
+  reader.voice_job.poll();reader:finish()
+  local blink=ui.dirty[#ui.dirty]
+  assert(#ui.dirty==before+1 and blink.widget==panel and blink.region==panel.voice_indicator.dimen)
+  paintIndicator(panel,false)
+  gesture(panel,'tap',screen.w/2,screen.h/2)
+  gesture(panel,'swipe')
+  stack={{},panel}
+  gesture(panel,'tap')
+  stack={panel}
+  assert(not panel.forwarded_event and panel.voice_phase=='listening' and #reader.jobs==0)
+ end
+ for _,quote in ipairs({false,'only the quote'}) do
+  local reader,tap,actions=fixture(quote)
+  local panel=reader.viewer
+  panel:setInputText('Private draft')
+  panel._input_widget.cursor=3
+  if quote then panel:queueExpanded(true);ui.ticks[#ui.ticks]()
+  else panel:onShow();ui.ticks[#ui.ticks]();assert(panel.keyboard_visible) end
+  begin(reader,tap)
+  if quote then reader.voice_job.poll() end -- Stop races an outstanding poll.
+  gesture(panel,'tap')
+  assert(not panel.voice_indicator and panel.voice_phase=='transcribing' and panel.covers_fullscreen==not panel.compact)
+  assert(ui.dirty[#ui.dirty].widget=='all' and panel._input_widget.cursor==3)
+  if quote then reader:finish() end
+  reader:finish()
+  assert(#reader.calls==0 and actions[#actions]=='stop')
+  reader.voice_job.poll();reader:finish()
+  assert(reader.network_kind=='sending' and not reader.voice_job)
+  reader:finish()
+  local call=reader.calls[1]
+  assert(#reader.calls==1 and call.path=='/v1/prompt' and call.id==reader.draft_scope)
+  assert(call.body.text:find('My question?',1,true) and not call.body.text:find('Private draft',1,true))
+  assert(call.body.text:find(quote or 'page-only text',1,true))
+  assert(not call.body.text:find(quote and 'page-only' or 'only the quote',1,true))
+  assert(call.body.displayText:find(quote and 'page 8' or 'page 23',1,true))
+  assert(reader.viewer:getInputText()=='Private draft')
+ end
+ for _,operation in ipairs({'cancel','close','suspend','detach','late'}) do
+  local reader,tap,actions=fixture('attached')
+  local panel=reader.viewer
+  begin(reader,tap)
+  if operation=='cancel' then gesture(panel,'hold')
+  elseif operation=='close' then reader:hide()
+  elseif operation=='suspend' then reader:onSuspend()
+  elseif operation=='detach' then reader:detachSelection()
+  else
+   gesture(panel,'tap');reader:finish();reader.voice_job.poll()
+   reader:hide();reader:finish()
+  end
+  reader:finish()
+  assert(actions[#actions]=='cancel' and not reader.voice_job and #reader.calls==0,operation)
+  assert(panel.dismissed or not panel.voice_indicator)
+ end
+ local pen,listen=fixture('ink')
+ local pad=pen.viewer
+ pad:setPenMode(true)
+ pad.ink_widget:attach()
+ pad.ink_data.strokes={{{10,10},{12,14}}}
+ local callback=pad.ink_widget.callback
+ assert(callback and device.input.stylus_callback==callback)
+ begin(pen,listen)
+ assert(device.input.stylus_callback~=callback)
+ gesture(pad,'hold')
+ pen:finish()
+ assert(pad.pen_mode and pad.covers_fullscreen and #pad.ink_data.strokes==1 and #pen.calls==0)
+ pen:hide()
+ local rotated,start=fixture(false)
+ local panel=rotated.viewer
+ panel:onShow()
+ local pending_open=ui.ticks[#ui.ticks]
+ begin(rotated,start)
+ pending_open();assert(not panel.keyboard_visible)
+ screen.w,screen.h=screen.h,screen.w
+ gesture(panel,'tap',screen.h-22,22)
+ ui.ticks[#ui.ticks]()
+ paintIndicator(panel,false)
+ gesture(panel,'tap',screen.h-22,22)
+ assert(panel.voice_phase=='listening')
+ rotated.voice_job.poll()
+ table.remove(rotated.jobs,1).callback(false,'timeout')
+ assert(not panel.voice_indicator and not rotated.voice_job and #rotated.calls==0)
+ screen.w,screen.h=screen.h,screen.w
+ local reader,tap=fixture(false)
+ reader.ui.document.getPageTextBoxes=function()return{}end
+ tap('listen')
+ assert(not reader.voice_job and #reader.jobs==0)
+ local delayed,press=fixture(false)
+ local connected,callback=network.runWhenConnected
+ network.runWhenConnected=function(_,cb)callback=cb end
+ press('listen');delayed:hide();callback()
+ network.runWhenConnected=connected
+ assert(#delayed.jobs==0)
+end)() end
+print('Voice UI checks passed: corner blink, keyboard hiding, rotation, tap to send, hold to cancel, scoped quote/page, draft and late callbacks')
+
+-- Native resume or an explicit recovery decision. The same scoped prompt and
+-- retry ID must survive confirmation, including a voice question with a draft.
+do (function()
+ for _,mode in ipairs({'confirm','cancel','edit','close','stop','voice'}) do
+  local r=scopedReader(bookSettings(),55)
+  r:render()
+  local panel=r.viewer
+  panel:setInputText('Unsent text')
+  local token='12345678-1111-2222-3333-444444444444'
+  local first,ID
+  function r:request(method,path,body,scope)
+   assert(path=='/v1/prompt' and method=='POST' and scope==r.draft_scope)
+   if not first then
+    assert(not body.recoveryToken)
+    first,ID=body.text,body.requestId
+    return {recoveryToken=token}
+   end
+   assert(body.text==first and body.requestId==ID and body.recoveryToken==token)
+   return {messages={{role='user',text='Recovered'}},notice='',active=false}
+  end
+  if mode=='voice' then
+   r:send('Spoken question',{preserve_composer=true,voice_context={document=r.ui.document,
+    text='Selected source',current_page=true,first_page=1,last_page=1}})
+  else r:send('Unsent text') end
+  if mode=='stop' then r:action('/v1/stop') end
+  local prior=#ui.shown
+  r:finish()
+  assert(first and #r.jobs==0 and panel:getInputText()=='Unsent text')
+  if mode=='stop' then assert(#ui.shown==prior)
+  else
+   local dialog=ui.shown[#ui.shown]
+   assert(dialog.ok_text=='Recover and send' and dialog.text:find('new thread',1,true))
+   ui:close(dialog)
+   if mode=='close' then r:hide() end
+   if mode=='edit' then panel:setInputText('Changed') end
+   if mode~='cancel' then dialog.ok_callback() end
+   if mode=='confirm' or mode=='voice' then
+    assert(#r.jobs==1)
+    r:finish()
+    assert(r.state.messages[1].text=='Recovered')
+    if mode=='voice' then
+     assert(first:find('Selected source',1,true) and panel:getInputText()=='Unsent text')
+    else assert(panel:getInputText()=='') end
+   else assert(#r.jobs==0) end
+  end
+ end
+end)() end
+print('Transcript recovery checks passed: confirmation, cancellation, edits, close, Stop, voice and request identity')

@@ -13,6 +13,7 @@ your Mac account or Kobo.
 | Kobo → Mac | TLS with an exact certificate pin checked before the device token or prompt is sent. Bind to a specific private IPv4 address; no plaintext or redirect fallback. |
 | Mac → Codex process | Local stdio with a dedicated profile, empty temporary workspace, restricted environment, and mandatory macOS sandbox. |
 | Codex → OpenAI | Authenticated loopback CONNECT proxy carrying upstream TLS. Only the configured official hosts on port 443 are permitted; private/reserved addresses are rejected. |
+| Voice → Mac microphone | Optional. The paired reader controls recording through the bridge. A separate Swift process opens the configured input and transcribes locally. |
 | Handwriting → recognizer | Bounded vectors sent to a separate Mac-local Apple Vision worker with no network access or Codex-profile access. |
 | Obsidian → bridge | Authenticated HTTP over a Unix socket in an owner-only directory with a separate companion credential; no LAN-facing Obsidian service or model RPC. |
 
@@ -68,14 +69,26 @@ notes/receipts; it does not revoke the token. A vault move needs an explicit mig
 flow, which is not implemented yet. See the [companion guide](../obsidian-kodex/README.md).
 
 Anyone obtaining the Kobo token can access that bridge's book chats and consume model
-allowance while it runs. Stop the bridge and deliberately rotate/reinstall reader
+allowance while it runs. With voice enabled, that token also permits remote microphone
+activation and transcript retrieval. The 60-second cap applies per recording. A token
+holder can initiate further recordings. The Swift helper runs as the Mac user and
+stores only the selected device ID and locale in `.private/voice-input.json`.
+The menu app starts with remote microphone access disabled until you enable
+it for that installation. It remembers the choice in Mac preferences. This
+switch controls only the app's server. The Terminal launcher still checks
+for its own worker and the shared input file. Only select a trusted bridge
+folder, since its settings specify the local executables to run.
+The bridge retains a completed transcript in memory for up to 15 seconds before
+expiry or replacement. Submitted transcripts and page text follow normal chat
+and archive retention. Stop the bridge and deliberately rotate/reinstall reader
 pairing if compromised. Do not expose the reader port through the router to the Internet.
 
 ## Submitted content and exports
 
 Ask composition, attachment preview, and handwriting preview do not submit model turns.
 Send submits typed/recognized text and its attached quotation; Explain submits its
-preset request immediately. No whole book, surrounding pages, PDF image, or library
+preset request immediately. Tapping the recording circle submits the transcript plus the attached
+quote or current page text. No whole book, surrounding pages, PDF image, or library
 index is automatically uploaded. Handwriting rasterization stays in memory on the Mac.
 
 A conservative prompt guard rejects recognizable credentials, private-key text, configured
@@ -99,9 +112,14 @@ A local vault save does not confirm that cloud sync has delivered the note elsew
 ## Retention and remaining limits
 
 Working chats and explicit archives survive restarts in private local storage and contain
-reader questions, submitted context, and assistant responses. The reader also checkpoints unsent drafts and ink in its local KOReader settings directory. Model runtime logs/state
-use a private temporary directory removed on clean shutdown; a forced exit can leave
-private temporary files. Authentication remains in the dedicated profile. See
+reader questions, submitted context, and assistant responses. The reader also checkpoints unsent drafts and ink in its local KOReader settings directory. The dedicated
+`.private/codex-home/` profile retains authentication, native book sessions and
+the Codex SQLite state. This can include additional copies of questions, selected
+pages and answers. Disabling `history.jsonl` does not disable native session
+storage. The bridge removes the temporary workspace and log directory on clean
+shutdown. A forced exit can leave temporary files. New chat and deleting an
+archive do not erase native Codex session files. Archive size limits apply only
+to KOdex archives. Thread IDs remain on the Mac and are excluded from exports. See
 [chats and archives](CHATS.md) for retention and capacity limits.
 
 The export queue and local receipts are bounded; delivered records remain stored until

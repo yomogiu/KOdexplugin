@@ -22,6 +22,16 @@ class RPC extends EventEmitter {
 }
 const body = (text, requestId = 'archive-request-001') => ({ text, requestId });
 
+// These archive-only fixtures have no private native thread index.
+async function recover(registry, prompt, book) {
+  let token;
+  await assert.rejects(registry.prompt(prompt, book), e => {
+    token = e.recoveryToken;
+    return e.status === 409 && typeof token === 'string';
+  });
+  return registry.prompt(prompt, book, token);
+}
+
 test('document basename stays out of model input and survives archive/reopen with readable titles', async t => {
   const { store } = await disk(t);
   const rpc = new RPC(), chats = new ChatRegistry(rpc, '/empty', [], { archives: store });
@@ -38,7 +48,7 @@ test('document basename stays out of model input and survives archive/reopen wit
   assert.equal(saved.documentName, documentName);
   assert.equal((await store.load(A, saved.id)).documentName, documentName);
   await chats.reopen({ archiveId: saved.id }, A);
-  await chats.prompt(body('Follow-up', 'follow-up-named-001'), A);rpc.answer(chats.chats.get(A), 'Another answer');
+  await recover(chats, body('Follow-up', 'follow-up-named-001'), A);rpc.answer(chats.chats.get(A), 'Another answer');
   await chats.reset(A);
   assert.equal((await chats.history(A)).archives[0].documentName, documentName);
 });
@@ -89,7 +99,7 @@ test('New chat archives per PDF, survives restart, reopens with bounded model co
   assert.equal(second.rpc.calls.length, 0, 'opening saved text does not call the model');
   await second.reopen({ archiveId: id }, A);
   assert.equal((await second.history(A)).archives.length, 1, 'retrying reopen does not duplicate archive');
-  await second.prompt(body('Follow-up', 'follow-up-request-001'), A);
+  await recover(second, body('Follow-up', 'follow-up-request-001'), A);
   const start = second.rpc.calls.find(c => c.method === 'turn/start');
   assert.match(start.params.input[0].text, /QUOTED BOOK CONTEXT/);
   assert.equal(start.params.input[1].text, 'Follow-up');
@@ -115,7 +125,7 @@ test('archives retain older exchanges beyond the lightweight 12-message snapshot
   assert.equal(saved.messages.length, 16); assert.equal(saved.messages[0].text, 'Question 0');
   await registry.reopen({ archiveId: id }, A);
   assert.equal(registry.snapshot(A).messages.length, 12);
-  await registry.prompt(body('More', 'request-after-reopen'), A);
+  await recover(registry, body('More', 'request-after-reopen'), A);
   assert.match(rpc.calls.at(-1).params.input[0].text, /Question 0/);
 });
 
@@ -171,31 +181,68 @@ test('restored context stays bounded and is rechecked by the existing outbound s
   const meta = await store.save(A, [{ role: 'user', text: 'Safe question' }, { role: 'assistant', text: 'x'.repeat(80000) }]);
   const rpc = new RPC(), registry = new ChatRegistry(rpc, '/empty', [], { archives: store });
   await registry.reopen({ archiveId: meta.id }, A);
-  await registry.prompt(body('Follow-up'), A);
-  assert(rpc.calls.at(-1).params.input[0].text.length < 64200);
+  await recover(registry, body('Follow-up'), A);
+  const replay = rpc.calls.at(-1).params.input[0].text;
+  assert.ok(replay.endsWith('Reader: Safe question\n\nAssistant: ' + 'x'.repeat(80000)));
+  assert.doesNotMatch(replay, /Earlier saved context omitted/);
   rpc.answer(registry.chats.get(A), 'Done');
   const unsafe = await store.save(B, [{ role: 'user', text: '192.168.1.7' }]);
   await registry.reopen({ archiveId: unsafe.id }, B);
   const before = rpc.calls.length;
-  await assert.rejects(registry.prompt(body('Follow-up'), B), /Prompt blocked/);
+  await assert.rejects(recover(registry, body('Follow-up'), B), /Prompt blocked/);
   assert.equal(rpc.calls.length, before);
   for (const value of [null, {}, { archiveId: '../file' }, { archiveId: meta.id, path: 'anything' }]) {
     await assert.rejects(registry.reopen(value, A));
   }
 });
 
+test('large archive replay keeps the latest full source and answer without a dangling older answer', async () => {
+  const archives = new MemoryArchives();
+  const source = 'é'.repeat(16000);
+  const answer = '🌿'.repeat(90000);
+  const saved = await archives.save(A, [
+    { role: 'user', text: 'Earlier question', wireText: 'a'.repeat(16000) },
+    { role: 'assistant', text: 'Old answer' + 'b'.repeat(50000) },
+    { role: 'user', text: 'Short display label', wireText: source },
+    { role: 'assistant', text: answer },
+  ]);
+  const rpc = new RPC(), registry = new ChatRegistry(rpc, '/empty', [], { archives });
+  await registry.reopen({ archiveId: saved.id }, A);
+  await recover(registry, body('Follow-up'), A);
+  const [replay, question] = rpc.calls.at(-1).params.input;
+  assert.ok(replay.text.length < 256200);
+  assert.ok(replay.text.endsWith('[Earlier saved context omitted]\nReader: ' + source + '\n\nAssistant: ' + answer));
+  assert.doesNotMatch(replay.text, /Old answer|Short display label/);
+  assert.equal(question.text, 'Follow-up');
+  rpc.answer(registry.chats.get(A), 'Done');
+  await registry.prompt(body('Again', 'archive-request-002'), A);
+  assert.deepEqual(rpc.calls.at(-1).params.input, [{ type: 'text', text: 'Again' }]);
+});
 
-test('history bounds reject the next prompt before losing archivable messages', async () => {
+
+test('long chats stay on one thread past 1,000 exchanges and retain every archived message', async () => {
   const rpc = new RPC(), registry = new ChatRegistry(rpc, '/empty');
-  await registry.prompt(body('Original'), A); rpc.answer(registry.chats.get(A), 'Answer');
-  const chat = registry.chats.get(A);
-  chat.transcript = Array.from({ length: 200 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: 'Message ' + i }));
-  const before = rpc.calls.length;
-  await assert.rejects(registry.prompt(body('One more', 'over-history-limit'), A), /history limit/);
-  assert.equal(rpc.calls.length, before);
+  for (let i = 1; i <= 1001; i++) {
+    await registry.prompt(body('Question ' + i, 'long-chat-id-' + i), A);
+    const chat = registry.chats.get(A);
+    if (i === 101) {
+      rpc.emit('notification', { method: 'item/completed', params: {
+        threadId: chat.threadId, item: { type: 'contextCompaction', id: 'compact' },
+      } });
+      assert.equal(chat.active, true);
+    }
+    rpc.answer(chat, 'Answer ' + i);
+  }
+  assert.equal(rpc.calls.length, 1002);
+  assert.equal(rpc.calls[0].method, 'thread/start');
+  assert.ok(rpc.calls.slice(1).every(c => c.method === 'turn/start' && c.params.threadId === 'thread-1' && c.params.input.length === 1));
+  assert.equal(registry.snapshot(A).messages.length, 12);
   await registry.reset(A);
   const saved = (await registry.history(A)).archives[0];
-  assert.equal(saved.messageCount, 200);
+  assert.equal(saved.messageCount, 2002);
+  const { messages } = await registry.archives.load(A, saved.id);
+  assert.equal(messages[0].text, 'Question 1');
+  assert.equal(messages.at(-1).text, 'Answer 1001');
 });
 
 test('disk listing extracts metadata without collecting transcript entries', async t => {

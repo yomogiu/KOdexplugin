@@ -3,7 +3,7 @@ import { mkdir, lstat, readdir, open, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const ID = /^[a-f0-9]{32}$/;
-const MAX_FILE = 3000000;
+const ARCHIVE_BUDGET = 128 * 1024 * 1024;
 export function validDocumentName(value) {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 240 &&
     !['.', '..'].includes(value) && !/[\\/\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(value);
@@ -16,7 +16,7 @@ function checkRecord(record, documentId, id) {
       typeof record.createdAt !== 'string' || !Number.isFinite(Date.parse(record.createdAt)) ||
       typeof record.title !== 'string' || record.title.length > 160 ||
       (record.documentName !== undefined && !validDocumentName(record.documentName)) ||
-      !Array.isArray(record.messages) || !record.messages.length || record.messages.length > 200 ||
+      !Array.isArray(record.messages) || !record.messages.length ||
       record.messages.some(m => !m || !['user', 'assistant'].includes(m.role) ||
         typeof m.text !== 'string' || m.text.length > 180000 ||
         (m.documentName !== undefined && (m.role !== 'user' || !validDocumentName(m.documentName))) ||
@@ -31,7 +31,7 @@ function metadata({ id, createdAt, title, messages, documentName }) {
 
 // A memory implementation keeps registry unit tests independent of disk.
 export class MemoryArchives {
-  constructor({ maxPerDocument = 50, maxArchives = 500, maxBytes = 128 * 1024 * 1024 } = {}) {
+  constructor({ maxPerDocument = 50, maxArchives = 500, maxBytes = ARCHIVE_BUDGET } = {}) {
     this.records = new Map();
     Object.assign(this, { maxPerDocument, maxArchives, maxBytes });
     this.queue = Promise.resolve();
@@ -72,11 +72,11 @@ export class MemoryArchives {
       const title = documentName ? `${question} — ${clip(documentName, 85)}` : [...firstQuestion.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim()].slice(0, 70).join('');
       const id = randomBytes(16).toString('hex');
       const record = checkRecord({ version: 1, documentId, id,
-        createdAt: new Date().toISOString(), title, ...(documentName ? { documentName } : {}), messages: structuredClone(messages) }, documentId, id);
+        createdAt: new Date().toISOString(), title, ...(documentName ? { documentName } : {}), messages }, documentId, id);
       const payload = JSON.stringify(record);
       const size = Buffer.byteLength(payload);
       const files = await this.inventory();
-      if (size > MAX_FILE || files.length >= this.maxArchives ||
+      if (size > ARCHIVE_BUDGET || files.length >= this.maxArchives ||
           files.filter(f => f.name.startsWith(documentId + '-')).length >= this.maxPerDocument ||
           files.reduce((n, f) => n + f.size, 0) + size > this.maxBytes) {
         throw Object.assign(new Error('Archive storage limit reached. Current conversation was kept; manage saved archives on the Mac.'), { status: 409 });
@@ -104,7 +104,7 @@ export class DiskArchives extends MemoryArchives {
     for (const name of await readdir(this.directory)) {
       if (!/^[a-f0-9]{32}-[a-f0-9]{32}\.json$/.test(name)) continue;
       const stat = await lstat(join(this.directory, name));
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > MAX_FILE) {
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > ARCHIVE_BUDGET) {
         throw new Error('Unsafe saved conversation file; archive left unchanged');
       }
       result.push({ name, size: stat.size });
@@ -137,7 +137,7 @@ export class DiskArchives extends MemoryArchives {
       const { constants } = await import('node:fs');
       file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
       const stat = await file.stat();
-      if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > MAX_FILE) throw new Error('Unsafe saved conversation file');
+      if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > ARCHIVE_BUDGET) throw new Error('Unsafe saved conversation file');
       return checkRecord(JSON.parse(await file.readFile('utf8')), documentId, id);
     } catch (e) {
       if (e.code === 'ENOENT') throw Object.assign(new Error('Saved conversation not found for this document'), { status: 404 });

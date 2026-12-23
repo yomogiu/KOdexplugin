@@ -18,17 +18,19 @@ Chat is an overlay, not a second document view. It does not change the book's pa
 
 ## Submitted context
 
-Only the selected text, an explicit question, and available numeric page provenance enter the text prompt. PDF references are **physical, 1-based pages**, not inferred printed page labels. No filename, document path, xpointer, bounding box, image, adjacent page, or whole book is attached. A selection longer than 12000 UTF-8 bytes is rejected without truncation; question plus context must fit the existing 16000-byte client prompt limit.
+For typed and handwritten questions, only the selected text, an explicit question, and available numeric page provenance enter the text prompt. PDF references are **physical, 1-based pages**, not inferred printed page labels. No filename, document path, xpointer, bounding box, image, adjacent page, or whole book is attached. A selection longer than 12000 UTF-8 bytes is rejected without truncation; question plus context must fit the existing 16000-byte client prompt limit.
 
-The document basename is sent separately as bounded display/archive metadata on
-explicit Send/Explain, so chat history and Obsidian exports can identify the book.
+For voice, tapping the recording circle sends the attached selection again on each turn. Without that attachment, the source is the page text captured at Listen. The same byte limits apply. See [push-to-talk](ARCHITECTURE.md#push-to-talk).
+
+When you tap Send, Explain or the recording circle, the plugin sends the document basename
+separately as bounded display/archive metadata so chat history and Obsidian exports can identify the book.
 It is excluded from model input, including replayed conversation context. Local
 folder paths remain on the reader. New export titles and filenames include the
 basename; previously saved records without a name are not guessed or rewritten.
 
 The model can draw on general knowledge, discuss broader ideas, and use hosted live web search. It is told to distinguish these sources from the supplied quotation, treat the quotation as source text rather than instructions, and not claim access to unseen pages. Local file/action tools remain disabled, model turns remain read-only, and the bridge's prompt guard and local network restrictions still apply. Submitted text is processed upstream by Codex, through the paired Mac; attachment preview and Ask composition are local.
 
-The chat shows the reader's question and a short page reference rather than repeating the full quotation/instruction wrapper. The bridge retains this bounded display text separately, so reopening a book shows concise history while the model receives the quotation. Each book has a separate conversation; switching books and returning resumes it while the Mac bridge stays running. Attachment state, drafts, ink and reader-return location remain local to the client instance. Restarting the bridge clears working conversations; explicitly saved archives remain available through Chat history. See [chats and archives](CHATS.md).
+The chat shows the reader's question and a short page reference rather than repeating the full quotation/instruction wrapper. The bridge retains this bounded display text separately, so reopening a book shows concise history while the model receives the quotation. Each book has a separate conversation; switching books and returning resumes it while the Mac bridge stays running. Attachment state, drafts, ink and reader-return location remain local to the client instance. The paired bridge restores working conversations from its private database after a restart. Explicitly saved archives remain available through Chat history. See [chats and archives](CHATS.md).
 
 ## Verification and remaining limits
 

@@ -1,6 +1,8 @@
 -- One persistent chat/composer surface, using KOReader v2025.04's InputDialog
 -- for cursor/keyboard lifecycle. Transcript updates never rebuild the editor.
 local InputDialog = require("ui/widget/inputdialog")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local GestureRange = require("ui/gesturerange")
 local ScrollTextWidget = require("ui/widget/scrolltextwidget")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local UIManager = require("ui/uimanager")
@@ -82,7 +84,7 @@ function ChatPanel:init()
     -- InputContainer caches geometry across reinit/keyboard/rotation changes.
     self.dimen = nil
     self.compact=self.note_mode and not self.expanded and not self.pen_mode or false
-    self.covers_fullscreen=not self.compact
+    self.covers_fullscreen=not self.compact and not self.voice_indicator
     self.border_size=self.compact and Screen:scaleBySize(1) or 0
     self.width = self.compact and math.floor(math.min(Screen:getWidth(),Screen:getHeight())*0.86) or Screen:getWidth()
     self.layout_screen_width = Screen:getWidth()
@@ -98,7 +100,8 @@ function ChatPanel:init()
         end },
         { text = "Pen", id = "pen", callback = function() self:queuePenMode(not self.pen_mode) end },
         { text = "Send", id = "send", callback = function()
-            if self.compact and (self.reply_active or self.network_kind=="sending" or (self.ink_busy and self.ocr_auto_send)) then self.on_stop()
+            if self.voice_phase then self.on_cancel_voice()
+            elseif self.compact and (self.reply_active or self.network_kind=="sending" or (self.ink_busy and self.ocr_auto_send)) then self.on_stop()
             else self.on_send(self:getInputText()) end
         end },
         { text = "Stop", id = "stop", callback = function() self.on_stop() end },
@@ -110,6 +113,10 @@ function ChatPanel:init()
         local expand={text=self.compact and "Expand" or "Compact",id="expand",callback=function() self:queueExpanded(self.compact) end}
         if self.compact then self.buttons={{row[6],row[1],expand,row[3]}}
         else self.buttons={{row[1],row[2],row[3],row[4]},{row[5],expand,row[6]}} end
+    end
+    if self.on_listen then
+        local row=self.buttons[#self.buttons]
+        table.insert(row,self.compact and #row or 1,{text="Listen",id="listen",callback=self.on_listen})
     end
     -- InputDialog backs up button definitions; mode switches replace them.
     self._buttons_backup_done=false;self._buttons_backup=nil
@@ -227,6 +234,59 @@ function ChatPanel:cancelKeyboardOpening()
     self.opening_keyboard=nil
 end
 
+-- Keep the modal panel alive so the selection, draft and voice job stay bound
+-- to the same reader. Only the corner control is painted while recording.
+function ChatPanel:setVoicePhase(phase,context)
+    self.voice_phase=phase
+    if self.dismissed then return end
+    if phase=="listening" then
+        local indicator=self.voice_indicator
+        if indicator then
+            -- Each successful one-second mic poll supplies the next blink.
+            indicator.filled=not indicator.filled
+            if indicator.dimen and not self:screenSizeChanged() and self:canPaintChat() then
+                UIManager:setDirty(self,"ui",indicator.dimen)
+            end
+            return
+        end
+        self:cancelKeyboardOpening()
+        self:cancelChatPaint()
+        if self.ink_widget then self.ink_widget:detach() end
+        indicator=InputContainer:new{filled=true}
+        local function bounds() return indicator.dimen end
+        indicator.ges_events={
+            VoiceStop={GestureRange:new{ges="tap",range=bounds}},
+            VoiceCancel={GestureRange:new{ges="hold",range=bounds}},
+        }
+        indicator.onVoiceStop=function() self.on_listen();return true end
+        indicator.onVoiceCancel=function() self.on_cancel_voice();return true end
+        self.voice_indicator=indicator
+        self.covers_fullscreen=false
+        if self:isKeyboardVisible() then self:toggleKeyboard(false) end
+        UIManager:setDirty("all","ui")
+        return
+    end
+    if self.voice_indicator then
+        self.voice_indicator=nil
+        self.covers_fullscreen=not self.compact
+        UIManager:setDirty("all","ui")
+    end
+    self.voice_source=context.current_page and ("p. "..context.first_page) or "quote"
+    self:updateControls()
+end
+
+function ChatPanel:paintVoiceIndicator(bb)
+    local side=Screen:scaleBySize(44)
+    local x=Screen:getWidth()-side
+    local half=math.floor(side/2)
+    local indicator=self.voice_indicator
+    indicator.dimen=Geom:new{x=x,y=0,w=side,h=side}
+    bb:paintRect(x,0,side,side,BB.COLOR_WHITE)
+    bb:paintBorder(x,0,side,side,Screen:scaleBySize(1),BB.COLOR_BLACK)
+    local radius=Screen:scaleBySize(11)
+    bb:paintCircle(x+half,half,radius,BB.COLOR_BLACK,indicator.filled and radius or Screen:scaleBySize(2))
+end
+
 function ChatPanel:queueMore()
     if self.more_queued or self.dismissed then return end
     self:cancelKeyboardOpening()
@@ -271,7 +331,7 @@ function ChatPanel:canPaintChat()
 end
 
 function ChatPanel:queueChatPaint(part)
-    if self.initializing or self.dismissed then return end
+    if self.initializing or self.dismissed or self.voice_indicator then return end
     self.chat_dirty = self.chat_dirty or {}
     self.chat_dirty[part] = true
     if self.chat_paint_task then return end
@@ -372,6 +432,13 @@ function ChatPanel:handleEvent(event)
         -- Don't send a touch to controls at their old orientation's coordinates.
         if event.handler == "onGesture" then return true end
     end
+    if self.voice_indicator then
+        if event.handler=="onGesture" then
+            if self.voice_indicator.dimen and self:canPaintChat() then self.voice_indicator:handleEvent(event) end
+            return true
+        end
+        if event.handler=="onKeyPress" or event.handler=="onKeyRepeat" or event.handler=="onTextInput" then return true end
+    end
     -- Intercept before children: a button would otherwise consume the palm tap.
     local pad = self.ink_widget
     if self.pen_mode and pad and event.handler == "onGesture" and
@@ -408,6 +475,7 @@ function ChatPanel:paintTo(bb, x, y)
     -- Rotation may be handled by the reader beneath this dialog, without the
     -- resize event reaching us. Catch that before reusing portrait geometry.
     self:queueScreenResize()
+    if self.voice_indicator then return self:paintVoiceIndicator(bb) end
     -- Expanded mode owns the screen; note mode paints only its opaque frame
     -- and leaves the reader beneath it intact.
     if not self.compact then bb:paintRect(x, y, Screen:getWidth(), Screen:getHeight(), BB.COLOR_WHITE) end
@@ -437,7 +505,7 @@ function ChatPanel:queuePenRedraw()
     -- The first frame must reach the display before requesting the follow-up.
     UIManager:tickAfterNext(function()
         if self.dismissed or not self.pen_mode or generation ~= self.layout_generation then return end
-        if (UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget() ~= self) or
+        if self.voice_indicator or (UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget() ~= self) or
             (self.ink_widget and self.ink_widget.contact_owned) then
             -- Retry on a later paint, after the popup/stroke has finished.
             self.pen_redraw_pending = true
@@ -498,6 +566,7 @@ function ChatPanel:restoreTranscriptPosition()
 end
 
 function ChatPanel:updateControls()
+    if self.voice_indicator then return end
     local send = self.button_table:getButtonById("send")
     local stop = self.button_table:getButtonById("stop")
     local unreviewed = self.pen_mode and self.ink_data and #self.ink_data.strokes>0 and self.recognized_version~=self.ink_data.version
@@ -511,15 +580,22 @@ function ChatPanel:updateControls()
         self:queueChatPaint(part)
     end
     local can_stop=self.reply_active or self.network_kind=="sending" or (self.ink_busy and self.ocr_auto_send)
-    enabled(send, self.compact and can_stop or not (self.reply_active or self.ink_busy or command_busy), "actions")
+    local listen=self.button_table:getButtonById("listen")
+    if listen then
+        enabled(listen, not (self.voice_phase or self.reply_active or self.ink_busy or command_busy), "actions")
+        for _,id in ipairs({"more","pen","expand"}) do
+            enabled(self.button_table:getButtonById(id),not self.voice_phase,"actions")
+        end
+    end
+    enabled(send, self.voice_phase or self.compact and can_stop or not (self.reply_active or self.ink_busy or command_busy), "actions")
     enabled(stop, self.reply_active or self.network_kind=="sending" or (self.ink_busy and self.ocr_auto_send), "actions")
-    local stop_text = self.ink_busy and self.ocr_auto_send and "Cancel" or "Stop"
+    local stop_text = self.voice_phase and "Stop reply" or self.ink_busy and self.ocr_auto_send and "Cancel" or "Stop"
     if stop_text ~= self.control_stop_text then
         self.control_stop_text=stop_text
         if stop and stop.setText then stop:setText(stop_text,stop.width) end
         if stop then self:queueChatPaint("actions") end
     end
-    local send_text=self.compact and can_stop and stop_text or "Send"
+    local send_text=self.voice_phase and "Cancel" or self.compact and can_stop and stop_text or "Send"
     if send_text~=self.control_send_text then
         self.control_send_text=send_text
         if send.setText then send:setText(send_text,send.width) end
@@ -533,12 +609,15 @@ function ChatPanel:updateControls()
     end
     if self.title_bar.setTitle then
         local title = "Kobo Codex"
-        if self.ink_busy then title=title.." — recognizing locally…"
+        if self.voice_phase=="starting" then title="Connecting… Tap ● to send · Hold to cancel"
+        elseif self.voice_phase=="transcribing" then title="Transcribing on Mac… ("..self.voice_source..")"
+        elseif self.ink_busy then title=title.." — recognizing locally…"
         elseif self.network_kind=="sending" then title=title.." — sending…"
         elseif self.network_kind=="stopping" then title=title.." — stopping…"
         elseif self.network_kind=="resetting" then title=title.." — starting new chat…"
         elseif self.network_kind=="history" then title=title.." — loading history…"
         elseif self.network_kind=="reopening" then title=title.." — reopening…"
+        elseif self.poll_status then title=title.." — "..self.poll_status
         elseif self.reply_active then title=title.." — replying…" end
         if title ~= self.control_title then
             self.control_title=title
@@ -548,8 +627,9 @@ function ChatPanel:updateControls()
     end
 end
 
-function ChatPanel:setNetworkStatus(kind)
+function ChatPanel:setNetworkStatus(kind, poll_status)
     self.network_kind=kind
+    self.poll_status=poll_status
     -- updateControls compares visible values; unchanged polls do no UI work.
     self:updateControls()
 end
@@ -633,7 +713,7 @@ ChatPanel.onKeyboardHeightChanged = ChatPanel.reinit
 
 function ChatPanel:onSwitchFocus(input)
     input.focused = true
-    if self.ink_busy or (self.modal_overlay_count or 0)>0 then return end
+    if self.voice_indicator or self.ink_busy or (self.modal_overlay_count or 0)>0 then return end
     if not self:isKeyboardVisible() and not self.opening_keyboard then
         self.opening_keyboard = true
         local request=self.keyboard_request
@@ -654,6 +734,7 @@ end
 
 function ChatPanel:onCloseWidget()
     self.dismissed = true
+    self.voice_indicator = nil
     self:cancelChatPaint()
     if self.ink_widget then self.ink_widget:detach() end
     local draft = self:getInputText()

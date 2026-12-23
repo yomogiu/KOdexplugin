@@ -160,6 +160,17 @@ test('browser-origin traffic and unexpected JSON are denied', async t => {
   await assert.rejects(f.client.call('/v1/prompt', { text: 'No model access here' }));
 });
 
+test('archive exports beyond 100 exchanges are still limited by encoded size', () => {
+  const item = { version: 1, id: 'a'.repeat(32), destinationId: 'b'.repeat(32), createdAt: '2026-11-08T00:00:00.000Z',
+    title: 'Long chat', source: { kind: 'archive', documentId: 'c'.repeat(32), conversationId: 'd'.repeat(32) },
+    messages: Array.from({ length: 202 }, (_, i) => ({
+      id: P.digest(String(i)).slice(0, 32), role: i % 2 ? 'assistant' : 'user', text: 'Message ' + i,
+    })) };
+  assert.match(P.render(item), /Message 201/);
+  for (const m of item.messages) m.text = 'x'.repeat(3000);
+  assert.throws(() => P.render(item), /oversized export/);
+});
+
 test('Markdown renderer contains remote embeds, HTML, and fence-breaking text as literals', () => {
   const item = { version: 1, id: 'a'.repeat(32), destinationId: 'b'.repeat(32), createdAt: '2026-11-08T00:00:00.000Z',
     title: 'title\nwith properties: true', source: { kind: 'sample' }, messages: [{ id: 'c'.repeat(32), role: 'assistant',

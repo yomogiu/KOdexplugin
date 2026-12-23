@@ -47,7 +47,7 @@ function record(value) {
       !['.', '..'].includes(value.source.documentName) && !/[\\/\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(value.source.documentName))) &&
     ['sample', 'archive'].includes(value.source.kind) &&
     (value.source.kind !== 'archive' || (ID.test(value.source.documentId) && ID.test(value.source.conversationId))) &&
-    Array.isArray(value.messages) && value.messages.length > 0 && value.messages.length <= 200 &&
+    Array.isArray(value.messages) && value.messages.length > 0 &&
     value.messages.every(m => keys(m, ['id', 'role', 'text'], ['submittedText']) && ID.test(m.id) &&
       ['user', 'assistant'].includes(m.role) && typeof m.text === 'string' && m.text.length <= 180000 &&
       (m.submittedText === undefined || (m.role === 'user' && typeof m.submittedText === 'string' && m.submittedText.length <= 16000))) &&
