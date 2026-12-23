@@ -641,7 +641,12 @@ export function handler(chat, token, { recognizer, voice } = {}) {
           reply(400, { error: 'Invalid recovery confirmation' }); return;
         }
       }
-      const result = path === '/v1/prompt' ? await chat.prompt(body, documentId, recoveryToken) : path === '/v1/stop' ? await chat.stop(documentId) : await chat.reset(documentId);
+      let result;
+      if (path === '/v1/prompt') {
+        result = scoped ? await chat.prompt(body, documentId, recoveryToken) : await chat.prompt(body);
+      } else {
+        result = path === '/v1/stop' ? await chat.stop(documentId) : await chat.reset(documentId);
+      }
       reply(200, versioned(documentId, result));
     } catch (e) {
       if (e.recoveryToken) {
